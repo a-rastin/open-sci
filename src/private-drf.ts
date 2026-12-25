@@ -18,6 +18,23 @@ type VerifyContactBody = {
   intake?: unknown;
 };
 
+type MutationResult = {
+  status: number;
+  outcome: string;
+  customerId: string | null;
+};
+
+type StoredIdempotencyRow = {
+  request_hash: string | null;
+  status: number | null;
+  outcome: string | null;
+  customer_id: string | null;
+};
+
+type Tx = {
+  query<T>(query: string, params?: unknown[]): Promise<{ rows: T[] }>;
+};
+
 const normalizePhone = (raw: unknown): string | null => {
   if (typeof raw !== "string") {
     return null;
@@ -44,8 +61,6 @@ const credentialsMatch = (authorization: string, expected: string): boolean => {
   return timingSafeEqual(suppliedDigest, expectedDigest);
 };
 
-class ConflictError extends Error {}
-
 const SCHEMA = `
   create table if not exists customers (
     id text primary key,
@@ -60,13 +75,89 @@ const SCHEMA = `
   );
   create table if not exists idempotency_keys (
     idempotency_key text primary key,
+    request_hash text,
+    status integer,
+    outcome text,
+    customer_id text,
     created_at timestamptz not null default now()
   );
+  alter table idempotency_keys add column if not exists request_hash text;
+  alter table idempotency_keys add column if not exists status integer;
+  alter table idempotency_keys add column if not exists outcome text;
+  alter table idempotency_keys add column if not exists customer_id text;
 `;
+
+const conflictResult: MutationResult = {
+  status: 409,
+  outcome: "conflict",
+  customerId: null,
+};
 
 export function createPrivateDrfHandler({ workloadCredential, database }: PrivateDrfHandlerOptions) {
   let schemaReady: Promise<unknown> | undefined;
   const ensureSchema = () => (schemaReady ??= database.exec(SCHEMA));
+
+  const sameRequest = (stored: StoredIdempotencyRow, hash: string) =>
+    stored.request_hash === hash;
+
+  const storedResult = (stored: StoredIdempotencyRow): MutationResult => ({
+    status: stored.status ?? 409,
+    outcome: stored.outcome ?? "conflict",
+    customerId: stored.customer_id,
+  });
+
+  const performMutation = async (
+    tx: Tx,
+    actorId: number,
+    phone: string,
+  ): Promise<MutationResult> => {
+    const association = await tx.query<{ customer_id: string }>(
+      "select customer_id from customer_associations where telegram_id = $1 and active = true",
+      [actorId],
+    );
+    if (association.rows.length > 0) {
+      return {
+        status: 200,
+        outcome: "customer_active",
+        customerId: association.rows[0].customer_id,
+      };
+    }
+
+    const existingCustomer = await tx.query<{ id: string }>(
+      "select id from customers where phone = $1",
+      [phone],
+    );
+    if (existingCustomer.rows.length > 0) {
+      return conflictResult;
+    }
+
+    const customerId = randomUUID();
+    const insertedCustomer = await tx.query(
+      "insert into customers (id, phone) values ($1, $2) on conflict (phone) do nothing returning id",
+      [customerId, phone],
+    );
+    if (insertedCustomer.rows.length === 0) {
+      return conflictResult;
+    }
+    const insertedAssociation = await tx.query(
+      "insert into customer_associations (telegram_id, customer_id) values ($1, $2) on conflict (telegram_id) do nothing returning telegram_id",
+      [actorId, customerId],
+    );
+    if (insertedAssociation.rows.length === 0) {
+      return conflictResult;
+    }
+    return { status: 200, outcome: "customer_active", customerId };
+  };
+
+  const respond = (result: MutationResult): Response => {
+    if (result.status === 409 || !result.customerId) {
+      return Response.json({ outcome: "conflict" }, { status: 409 });
+    }
+    return Response.json(
+      { outcome: result.outcome, customer: { id: result.customerId } },
+      { status: result.status },
+    );
+  };
 
   return async function handlePrivateRequest(request: Request): Promise<Response> {
     if (!credentialsMatch(request.headers.get("authorization") ?? "", workloadCredential)) {
@@ -107,65 +198,52 @@ export function createPrivateDrfHandler({ workloadCredential, database }: Privat
     await ensureSchema();
 
     const idempotencyKey = request.headers.get("idempotency-key");
-    const result = await database
-      .transaction(async (tx) => {
-        if (idempotencyKey) {
-          const reserved = await tx.query(
-            "insert into idempotency_keys (idempotency_key) values ($1) on conflict (idempotency_key) do nothing returning idempotency_key",
-            [idempotencyKey],
-          );
-          if (reserved.rows.length === 0) {
-            throw new ConflictError();
-          }
-        }
-
-        const association = await tx.query<{ customer_id: string }>(
-          "select customer_id from customer_associations where telegram_id = $1 and active = true",
-          [actorId],
-        );
-        if (association.rows.length > 0) {
-          return { customerId: association.rows[0].customer_id, conflict: false };
-        }
-
-        const existingCustomer = await tx.query<{ id: string }>(
-          "select id from customers where phone = $1",
-          [phone],
-        );
-        if (existingCustomer.rows.length > 0) {
-          throw new ConflictError();
-        }
-
-        const customerId = randomUUID();
-        const insertedCustomer = await tx.query(
-          "insert into customers (id, phone) values ($1, $2) on conflict (phone) do nothing returning id",
-          [customerId, phone],
-        );
-        if (insertedCustomer.rows.length === 0) {
-          throw new ConflictError();
-        }
-        const insertedAssociation = await tx.query(
-          "insert into customer_associations (telegram_id, customer_id) values ($1, $2) on conflict (telegram_id) do nothing returning telegram_id",
-          [actorId, customerId],
-        );
-        if (insertedAssociation.rows.length === 0) {
-          throw new ConflictError();
-        }
-        return { customerId, conflict: false };
-      })
-      .catch((error: unknown) => {
-        if (error instanceof ConflictError) {
-          return { customerId: null, conflict: true };
-        }
-        throw error;
-      });
-
-    if (result.conflict || !result.customerId) {
-      return Response.json({ outcome: "conflict" }, { status: 409 });
+    if (!idempotencyKey) {
+      const result = await database.transaction((tx) =>
+        performMutation(tx, actorId, phone),
+      );
+      return respond(result);
     }
 
-    return Response.json(
-      { outcome: "customer_active", customer: { id: result.customerId } },
-      { status: 200 },
-    );
+    const requestHash = createHash("sha256")
+      .update(
+        JSON.stringify([
+          body.update_id ?? null,
+          body.action,
+          actorId,
+          body.chat?.id ?? null,
+          body.chat?.type,
+          contactUserId,
+          phone,
+        ]),
+      )
+      .digest("hex");
+
+    const result = await database.transaction(async (tx) => {
+      const reserved = await tx.query(
+        "insert into idempotency_keys (idempotency_key, request_hash) values ($1, $2) on conflict (idempotency_key) do nothing returning idempotency_key",
+        [idempotencyKey, requestHash],
+      );
+      if (reserved.rows.length === 0) {
+        const existing = await tx.query<StoredIdempotencyRow>(
+          "select request_hash, status, outcome, customer_id from idempotency_keys where idempotency_key = $1",
+          [idempotencyKey],
+        );
+        const stored = existing.rows[0];
+        if (!stored || !sameRequest(stored, requestHash)) {
+          return conflictResult;
+        }
+        return storedResult(stored);
+      }
+
+      const mutation = await performMutation(tx, actorId, phone);
+      await tx.query(
+        "update idempotency_keys set status = $2, outcome = $3, customer_id = $4 where idempotency_key = $1",
+        [idempotencyKey, mutation.status, mutation.outcome, mutation.customerId],
+      );
+      return mutation;
+    });
+
+    return respond(result);
   };
 }
