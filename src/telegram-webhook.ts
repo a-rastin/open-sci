@@ -59,6 +59,13 @@ export function createTelegramWebhookHandler({
         from?: { id: number };
         message?: { chat?: { id: number; type?: string } };
       };
+      pre_checkout_query?: {
+        id?: string;
+        from?: { id: number };
+        currency?: string;
+        total_amount?: number;
+        invoice_payload?: string;
+      };
     };
     const message = update.message;
     const callbackQuery = update.callback_query;
@@ -94,10 +101,13 @@ export function createTelegramWebhookHandler({
       return new Response(null, { status: 200 });
     }
 
-    const isMemberOfPublicChannel = async (userId: number): Promise<boolean> => {
+    const isMemberOfPublicChannel = async (
+      userId: number,
+      timeoutMs = 15_000,
+    ): Promise<boolean> => {
       let isMember = false;
       const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 15_000);
+      const timeout = setTimeout(() => controller.abort(), timeoutMs);
       try {
         const membership = await callTelegram(
           botToken,
@@ -122,6 +132,64 @@ export function createTelegramWebhookHandler({
       }
       return isMember;
     };
+
+    const preCheckoutQuery = update.pre_checkout_query;
+    if (preCheckoutQuery) {
+      const queryId = preCheckoutQuery.id;
+      const actorId = preCheckoutQuery.from?.id;
+      const payload = preCheckoutQuery.invoice_payload;
+      let eligible = false;
+      if (
+        typeof queryId === "string" &&
+        queryId.length > 0 &&
+        typeof actorId === "number" &&
+        Number.isSafeInteger(actorId) &&
+        typeof payload === "string" &&
+        payload.length > 0 &&
+        preCheckoutQuery.currency === "XTR" &&
+        typeof preCheckoutQuery.total_amount === "number" &&
+        Number.isSafeInteger(preCheckoutQuery.total_amount) &&
+        preCheckoutQuery.total_amount > 0 &&
+        publicChannelId &&
+        privateDrfBaseUrl &&
+        workloadCredential &&
+        (await isMemberOfPublicChannel(actorId, 4_000))
+      ) {
+        try {
+          const response = await fetch(
+            `${privateDrfBaseUrl}/private/v1/customer-identity/pre-checkout-eligibility`,
+            {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                Authorization: `Bearer ${workloadCredential}`,
+              },
+              body: JSON.stringify({
+                action: "pre-checkout-eligibility",
+                actor: { telegram_id: actorId },
+                attempt_id: payload,
+                currency: preCheckoutQuery.currency,
+                total_amount: preCheckoutQuery.total_amount,
+              }),
+              signal: AbortSignal.timeout(4_000),
+            },
+          );
+          const body = (await response.json().catch(() => null)) as {
+            outcome?: string;
+          } | null;
+          eligible = response.ok && body?.outcome === "eligible";
+        } catch {
+          eligible = false;
+        }
+      }
+      if (typeof queryId === "string" && queryId.length > 0) {
+        await callTelegram(botToken, "answerPreCheckoutQuery", {
+          pre_checkout_query_id: queryId,
+          ok: eligible,
+        });
+      }
+      return new Response(null, { status: 200 });
+    }
 
     const sendJoinInstructions = (chatId: number) =>
       callTelegram(botToken, "sendMessage", {

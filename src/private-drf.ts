@@ -15,6 +15,9 @@ type VerifyContactBody = {
   chat?: { id?: unknown; type?: unknown };
   contact?: { user_id?: unknown; phone_number?: unknown };
   approval_token?: unknown;
+  attempt_id?: unknown;
+  currency?: unknown;
+  total_amount?: unknown;
   forwarded?: unknown;
   forward_origin?: unknown;
   username?: unknown;
@@ -247,7 +250,8 @@ export function createPrivateDrfHandler({
         url.pathname !== "/private/v1/customer-identity/authorize" &&
         url.pathname !== "/private/v1/customer-identity/approve-transfer" &&
         url.pathname !== "/private/v1/customer-identity/open-commerce-attempt" &&
-        url.pathname !== "/private/v1/customer-identity/read-commerce-attempt")
+        url.pathname !== "/private/v1/customer-identity/read-commerce-attempt" &&
+        url.pathname !== "/private/v1/customer-identity/pre-checkout-eligibility")
     ) {
       return new Response(null, { status: 404 });
     }
@@ -413,6 +417,42 @@ export function createPrivateDrfHandler({
           return Response.json({ outcome: "not_found" }, { status: 404 });
         }
         return Response.json({ outcome: "conflict" }, { status: 409 });
+      } catch {
+        return Response.json({ outcome: "dependency_unavailable" }, { status: 503 });
+      }
+    }
+
+    if (url.pathname === "/private/v1/customer-identity/pre-checkout-eligibility") {
+      let body: VerifyContactBody;
+      try {
+        body = (await request.json()) as VerifyContactBody;
+      } catch {
+        return Response.json({ outcome: "invalid_request" }, { status: 422 });
+      }
+      const actorId = body.actor?.telegram_id;
+      if (
+        body.action !== "pre-checkout-eligibility" ||
+        typeof actorId !== "number" ||
+        !Number.isSafeInteger(actorId) ||
+        typeof body.attempt_id !== "string" ||
+        body.attempt_id.length === 0 ||
+        body.currency !== "XTR" ||
+        typeof body.total_amount !== "number" ||
+        !Number.isSafeInteger(body.total_amount) ||
+        body.total_amount <= 0
+      ) {
+        return Response.json({ outcome: "invalid_request" }, { status: 422 });
+      }
+      try {
+        await ensureSchema();
+        const eligible = await database.query(
+          "select 1 from commerce_attempts a join customer_associations ca on ca.customer_id = a.customer_id and ca.telegram_id = $2 and ca.active = true where a.id = $1 and a.status = 'unpaid' and a.payer_telegram_id = $2",
+          [body.attempt_id, actorId],
+        );
+        return Response.json(
+          { outcome: eligible.rows.length > 0 ? "eligible" : "ineligible" },
+          { status: 200 },
+        );
       } catch {
         return Response.json({ outcome: "dependency_unavailable" }, { status: 503 });
       }
