@@ -805,6 +805,7 @@ export function createTelegramWebhookHandler({
                 draft,
                 skip: true,
               });
+              return new Response(null, { status: 200 });
             } else if (callbackQuery.data.startsWith(`intake:option:${draft.step}:`)) {
               const index = Number(
                 callbackQuery.data.slice(`intake:option:${draft.step}:`.length),
@@ -824,8 +825,10 @@ export function createTelegramWebhookHandler({
                   draft,
                   value,
                 });
+                return new Response(null, { status: 200 });
               }
             }
+            await intakePrompt(chatId, draft.step);
           }
         }
         return new Response(null, { status: 200 });
