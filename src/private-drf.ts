@@ -302,6 +302,14 @@ const SCHEMA = `
     expires_at timestamptz not null,
     created_at timestamptz not null default now()
   );
+  create table if not exists work_items (
+    id text primary key,
+    kind text not null,
+    draft_id text,
+    customer_id text,
+    status text not null default 'pending',
+    created_at timestamptz not null default now()
+  );
 `;
 
 const conflictResult: MutationResult = {
@@ -315,10 +323,20 @@ export function createPrivateDrfHandler({
   database,
   ingressLimit,
   now = () => new Date(),
+  enqueueWork,
 }: PrivateDrfHandlerOptions) {
   let schemaReady: Promise<unknown> | undefined;
   const windows = new Map<number, { start: number; count: number }>();
   const ensureSchema = () => (schemaReady ??= database.exec(SCHEMA));
+
+  const recordDraftCleanup = async (tx: Tx, draftId: string, customerId: string) => {
+    const workId = randomUUID();
+    await tx.query(
+      "insert into work_items (id, kind, draft_id, customer_id) values ($1, 'draft_cleanup', $2, $3)",
+      [workId, draftId, customerId],
+    );
+    return workId;
+  };
 
   const sameRequest = (stored: StoredIdempotencyRow, hash: string) =>
     stored.request_hash === hash;
@@ -443,10 +461,39 @@ export function createPrivateDrfHandler({
       if (body.action !== "sweep-due-work") {
         return Response.json({ outcome: "invalid_request" }, { status: 422 });
       }
-      return Response.json(
-        { outcome: "due_work_swept", due_work: [] },
-        { status: 200 },
-      );
+      try {
+        await ensureSchema();
+        const dueWork = await database.transaction(async (tx) => {
+          const expired = await tx.query<{ id: string; customer_id: string }>(
+            "select id, customer_id from order_drafts where expires_at <= $1",
+            [now()],
+          );
+          for (const row of expired.rows) {
+            await recordDraftCleanup(tx, row.id, row.customer_id);
+            await tx.query("delete from order_drafts where id = $1", [row.id]);
+          }
+          const work = await tx.query<{
+            id: string;
+            kind: string;
+            draft_id: string | null;
+            customer_id: string | null;
+          }>(
+            "select id, kind, draft_id, customer_id from work_items where status = 'pending' order by created_at, id",
+          );
+          return work.rows.map((row) => ({
+            id: row.id,
+            kind: row.kind,
+            draft_id: row.draft_id,
+            customer_id: row.customer_id,
+          }));
+        });
+        return Response.json(
+          { outcome: "due_work_swept", due_work: dueWork },
+          { status: 200 },
+        );
+      } catch {
+        return Response.json({ outcome: "dependency_unavailable" }, { status: 503 });
+      }
     }
 
     if (url.pathname === "/private/v1/catalog/prices") {
@@ -661,6 +708,9 @@ export function createPrivateDrfHandler({
         );
         if (draft.rows.length === 0) {
           return Response.json({ outcome: "not_found" }, { status: 404 });
+        }
+        if (now().getTime() >= new Date(draft.rows[0].expires_at).getTime()) {
+          return Response.json({ outcome: "draft_expired" }, { status: 409 });
         }
         return Response.json(
           { outcome: "draft_read", draft: draftView(draft.rows[0]) },
@@ -1007,6 +1057,10 @@ export function createPrivateDrfHandler({
                 await release();
                 return { status: 404, outcome: "not_found" };
               }
+              if (now().getTime() >= new Date(row.expires_at).getTime()) {
+                await release();
+                return { status: 409, outcome: "draft_expired" };
+              }
               if (Number(row.version) !== version) {
                 await release();
                 return { status: 409, outcome: "stale_version" };
@@ -1063,6 +1117,9 @@ export function createPrivateDrfHandler({
           if (result.status === 404) {
             return Response.json({ outcome: "not_found" }, { status: 404 });
           }
+          if (result.outcome === "draft_expired") {
+            return Response.json({ outcome: "draft_expired" }, { status: 409 });
+          }
           if (result.outcome === "stale_version") {
             return Response.json({ outcome: "stale_version" }, { status: 409 });
           }
@@ -1102,7 +1159,7 @@ export function createPrivateDrfHandler({
             ]),
           )
           .digest("hex");
-        type DiscardResult = { status: number; outcome: string };
+        type DiscardResult = { status: number; outcome: string; workId?: string };
         try {
           await ensureSchema();
           const result = await database.transaction(
@@ -1136,14 +1193,29 @@ export function createPrivateDrfHandler({
                 return { status: 403, outcome: "forbidden" };
               }
               const customerId = association.rows[0].customer_id;
+              const existingDraft = await tx.query<{ id: string }>(
+                "select id from order_drafts where customer_id = $1",
+                [customerId],
+              );
+              const draftId = existingDraft.rows[0]?.id;
+              const workId = draftId
+                ? await recordDraftCleanup(tx, draftId, customerId)
+                : undefined;
               await tx.query("delete from order_drafts where customer_id = $1", [customerId]);
               await tx.query(
                 "update idempotency_keys set status = $2, outcome = $3, customer_id = $4 where idempotency_key = $1",
                 [idempotencyKey, 200, "draft_discarded", customerId],
               );
-              return { status: 200, outcome: "draft_discarded" };
+              return { status: 200, outcome: "draft_discarded", workId };
             },
           );
+          if (result.workId && enqueueWork) {
+            try {
+              await enqueueWork(result.workId);
+            } catch {
+              // Durable work remains due for the periodic sweep.
+            }
+          }
           if (result.status === 403) {
             return Response.json({ outcome: "forbidden" }, { status: 403 });
           }
