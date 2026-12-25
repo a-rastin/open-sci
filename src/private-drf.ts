@@ -103,9 +103,8 @@ const readOfferTerms = async (
   service: string,
   degree: unknown,
 ): Promise<OfferTerms | null> => {
-  if (typeof degree !== "string" || degree.length === 0) {
-    return null;
-  }
+  const degreeKey =
+    typeof degree === "string" && degree.length > 0 ? degree : "all";
   const serviceRow = await tx.query<{
     standard_days: number | string;
     rush_days: number | string;
@@ -120,7 +119,7 @@ const readOfferTerms = async (
   }
   const priceRow = await tx.query<{ base_price: number | string }>(
     "select base_price from catalog_prices where service = $1 and degree = $2",
-    [service, degree],
+    [service, degreeKey],
   );
   if (priceRow.rows.length === 0) {
     return null;
@@ -132,7 +131,7 @@ const readOfferTerms = async (
     standard: { total: basePrice, delivery_days: Number(row.standard_days) },
     rush: { total: basePrice + rushSurcharge, delivery_days: Number(row.rush_days) },
     catalog_version: Number(row.version),
-    degree,
+    degree: degreeKey,
   };
 };
 
@@ -165,7 +164,26 @@ const THESIS_PROPOSAL_STEPS = [
   "price_offer",
 ] as const;
 
-const OPTIONAL_ANSWER_STEPS = new Set(["advisor", "extra_details"]);
+const RESEARCH_PROJECT_PROPOSAL_STEPS = [
+  "university",
+  "title",
+  "study_type",
+  "lead_researcher",
+  "other_researchers",
+  "extra_details",
+  "price_offer",
+] as const;
+
+const SERVICE_STEPS: Record<string, readonly string[]> = {
+  "thesis-proposal-writing": THESIS_PROPOSAL_STEPS,
+  "research-project-proposal-writing": RESEARCH_PROJECT_PROPOSAL_STEPS,
+};
+
+const OPTIONAL_ANSWER_STEPS = new Set([
+  "advisor",
+  "other_researchers",
+  "extra_details",
+]);
 
 const validateAnswer = (
   step: string,
@@ -1074,8 +1092,9 @@ export function createPrivateDrfHandler({
                 await release();
                 return { status: 422, outcome: "invalid_answer" };
               }
-              const stepIndex = (THESIS_PROPOSAL_STEPS as readonly string[]).indexOf(field);
-              const nextStep = THESIS_PROPOSAL_STEPS[stepIndex + 1];
+              const steps = SERVICE_STEPS[row.service] ?? THESIS_PROPOSAL_STEPS;
+              const stepIndex = steps.indexOf(field);
+              const nextStep = steps[stepIndex + 1];
               const currentAnswers =
                 typeof row.answers === "string"
                   ? (JSON.parse(row.answers) as Record<string, unknown>)

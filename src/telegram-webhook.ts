@@ -383,18 +383,32 @@ export function createTelegramWebhookHandler({
       });
     };
 
-    const intakePrompt = async (chatId: number, step: string) => {
+    const intakePrompt = async (
+      chatId: number,
+      step: string,
+      service?: string,
+    ) => {
+      const isResearchProject =
+        service === "research-project-proposal-writing";
       const prompts: Record<
         string,
         { text: string; options?: readonly string[]; skipLabel?: string }
       > = {
-        university: { text: "نام دانشگاه محل تحصیل خود را وارد کنید" },
+        university: {
+          text: isResearchProject
+            ? "نام دانشگاه محل انجام مطالعه را وارد کنید"
+            : "نام دانشگاه محل تحصیل خود را وارد کنید",
+        },
         degree: {
           text: "مقطع تحصیلی خود را انتخاب کنید",
           options: Object.keys(DEGREE_LABELS),
         },
         major: { text: "نام رشته تحصیلی خود را وارد کنید" },
-        title: { text: "عنوان پروپوزال خود را وارد کنید" },
+        title: {
+          text: isResearchProject
+            ? "عنوان طرح تحقیقاتی را وارد کنید"
+            : "عنوان پروپوزال خود را وارد کنید",
+        },
         study_type: {
           text: "نوع مطالعه خود را انتخاب کنید",
           options: STUDY_TYPES,
@@ -404,6 +418,13 @@ export function createTelegramWebhookHandler({
         advisor: {
           text: "نام استاد(ان) مشاور خود را وارد کنید",
           skipLabel: "بدون مشاور",
+        },
+        lead_researcher: {
+          text: "نام و نام خانوادگی پژوهشگر اصلی را وارد کنید",
+        },
+        other_researchers: {
+          text: "نام و نام خانوادگی سایر پژوهشگر(ان) را وارد کنید",
+          skipLabel: "بدون پژوهشگر دیگر",
         },
         extra_details: {
           text: "توضیحات اضافه خود را وارد کنید",
@@ -447,13 +468,18 @@ export function createTelegramWebhookHandler({
           }),
         });
         const body = (await response.json().catch(() => null)) as {
-          draft?: { id?: string; version?: number; step?: string };
+          draft?: { id?: string; version?: number; step?: string; service?: string };
         } | null;
         const draft = body?.draft;
         if (!response.ok || !draft?.id || !draft.step || typeof draft.version !== "number") {
           return null;
         }
-        return { id: draft.id, step: draft.step, version: draft.version };
+        return {
+          id: draft.id,
+          step: draft.step,
+          version: draft.version,
+          service: draft.service,
+        };
       } catch {
         return null;
       }
@@ -491,7 +517,7 @@ export function createTelegramWebhookHandler({
       updateId: number;
       chatId: number;
       actorId: number;
-      draft: { id: string; step: string; version: number };
+      draft: { id: string; step: string; version: number; service?: string };
       value?: string;
       skip?: boolean;
     }) => {
@@ -523,6 +549,7 @@ export function createTelegramWebhookHandler({
             id?: string;
             step?: string;
             version?: number;
+            service?: string;
             offer?: PriceOffer;
           };
         } | null;
@@ -540,7 +567,11 @@ export function createTelegramWebhookHandler({
               body.draft.offer,
             );
           } else {
-            await intakePrompt(options.chatId, body.draft.step);
+            await intakePrompt(
+              options.chatId,
+              body.draft.step,
+              body.draft.service ?? options.draft.service,
+            );
           }
         } else {
           await callTelegram(botToken, "sendMessage", {
@@ -741,7 +772,8 @@ export function createTelegramWebhookHandler({
       if (serviceCode) {
         if (await isMemberOfPublicChannel(actorId)) {
           if (
-            serviceCode === "thesis-proposal-writing" &&
+            (serviceCode === "thesis-proposal-writing" ||
+              serviceCode === "research-project-proposal-writing") &&
             privateDrfBaseUrl &&
             workloadCredential &&
             typeof update.update_id === "number"
@@ -767,10 +799,7 @@ export function createTelegramWebhookHandler({
                   outcome?: string;
                 } | null;
                 if (response.ok && body?.outcome === "draft_started") {
-                  await callTelegram(botToken, "sendMessage", {
-                    chat_id: chatId,
-                    text: "نام دانشگاه محل تحصیل خود را وارد کنید",
-                  });
+                  await intakePrompt(chatId, "university", serviceCode);
                 } else if (response.status === 403) {
                   await sendVerificationInstructions(chatId);
                 }
@@ -828,7 +857,7 @@ export function createTelegramWebhookHandler({
                 return new Response(null, { status: 200 });
               }
             }
-            await intakePrompt(chatId, draft.step);
+            await intakePrompt(chatId, draft.step, draft.service);
           }
         }
         return new Response(null, { status: 200 });
