@@ -75,6 +75,11 @@ export function createTelegramWebhookHandler({
             ],
           },
         });
+      } else {
+        await callTelegram(botToken, "sendMessage", {
+          chat_id: message.chat.id,
+          text: "برای استفاده از ربات، ابتدا عضو کانال عمومی ما شوید و سپس دوباره /start را بزنید.",
+        });
       }
     }
 
