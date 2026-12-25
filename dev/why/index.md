@@ -65,10 +65,12 @@ name: index
 
 ## O
 
+- [Order intake](order-intake.md) — one live draft replacement and text-only extra-details attachment rejection
+
 ## P
 
 - [Paid outcomes](paid-outcomes.md) — fail-closed pre-checkout eligibility and membership-independent payment event ingestion
-- [Pricing](pricing.md) — seeded catalog terms, flat-price sentinel, and independent Degree prices
+- [Pricing](pricing.md) — seeded catalog terms, flat-price sentinel, independent Degree prices, and offer/Quote locking
 - [Private ingress](private-ingress.md) — workload-credential isolation, per-actor limits, and fail-closed outcomes
 
 ## Q
