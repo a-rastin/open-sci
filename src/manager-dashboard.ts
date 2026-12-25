@@ -205,5 +205,12 @@ export const createManagerDashboard = ({ managers, prices = [], now }: ManagerDa
     }
   };
 
-  return Object.assign(handleDashboardRequest, { offboardManager });
+  const recoverManagerMfa = (name: string, newTotpSecret: string): void => {
+    const manager = managers.find((candidate) => candidate.name === name);
+    if (manager) {
+      manager.totpSecret = newTotpSecret;
+    }
+  };
+
+  return Object.assign(handleDashboardRequest, { offboardManager, recoverManagerMfa });
 };
