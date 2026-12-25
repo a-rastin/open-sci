@@ -195,15 +195,16 @@ export function createPrivateDrfHandler({ workloadCredential, database }: Privat
       return Response.json({ outcome: "invalid_contact" }, { status: 422 });
     }
 
-    await ensureSchema();
-
     const idempotencyKey = request.headers.get("idempotency-key");
-    if (!idempotencyKey) {
-      const result = await database.transaction((tx) =>
-        performMutation(tx, actorId, phone),
-      );
-      return respond(result);
+    const expectedIdempotencyKey =
+      typeof body.update_id === "number" && Number.isSafeInteger(body.update_id)
+        ? `${body.update_id}:${body.action}`
+        : null;
+    if (!idempotencyKey || !expectedIdempotencyKey || idempotencyKey !== expectedIdempotencyKey) {
+      return Response.json({ outcome: "invalid_idempotency_key" }, { status: 422 });
     }
+
+    await ensureSchema();
 
     const requestHash = createHash("sha256")
       .update(
