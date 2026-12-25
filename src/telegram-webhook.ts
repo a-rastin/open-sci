@@ -1,15 +1,81 @@
 export type TelegramWebhookOptions = {
   webhookSecret: string;
+  botToken?: string;
+  publicChannelId?: string;
 };
+
+async function callTelegram(
+  botToken: string | undefined,
+  method: string,
+  body: Record<string, unknown>,
+) {
+  const response = await fetch(`https://api.telegram.org/bot${botToken}/${method}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  return (await response.json()) as { ok: boolean; result?: unknown };
+}
 
 export function createTelegramWebhookHandler({
   webhookSecret,
+  botToken,
+  publicChannelId,
 }: TelegramWebhookOptions) {
   return async function handleWebhook(request: Request): Promise<Response> {
     if (
       request.headers.get("X-Telegram-Bot-Api-Secret-Token") !== webhookSecret
     ) {
       return new Response(null, { status: 401 });
+    }
+
+    const update = (await request.json()) as {
+      message?: {
+        text?: string;
+        from?: { id: number };
+        chat?: { id: number; type?: string };
+      };
+    };
+    const message = update.message;
+
+    if (
+      message?.chat?.type === "private" &&
+      message.text === "/start" &&
+      message.from &&
+      message.chat
+    ) {
+      const membership = await callTelegram(botToken, "getChatMember", {
+        chat_id: publicChannelId,
+        user_id: message.from.id,
+      });
+
+      if (
+        membership.ok &&
+        ["member", "administrator", "creator"].includes(
+          (membership.result as { status?: string } | undefined)?.status ?? "",
+        )
+      ) {
+        await callTelegram(botToken, "sendMessage", {
+          chat_id: message.chat.id,
+          text: "منوی فروشگاه",
+          reply_markup: {
+            inline_keyboard: [
+              [
+                { text: "🛒 فروشگاه", callback_data: "shop" },
+                { text: "📦 سفارش‌های من", callback_data: "orders" },
+              ],
+              [
+                { text: "💰 کیف پول", callback_data: "wallet" },
+                { text: "🎟 کد دعوت", callback_data: "referral" },
+              ],
+              [
+                { text: "🏷 قیمت‌ها", callback_data: "prices" },
+                { text: "💬 پشتیبانی", callback_data: "support" },
+              ],
+            ],
+          },
+        });
+      }
     }
 
     return new Response(null, { status: 200 });
