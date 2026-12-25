@@ -189,9 +189,18 @@ const ARTICLE_WRITING_STEPS = [
   "price_offer",
 ] as const;
 
+const EDITING_STEPS = [
+  "source_document",
+  "comments",
+  "extra_details",
+  "price_offer",
+] as const;
+
 const SERVICE_STEPS: Record<string, readonly string[]> = {
   "thesis-proposal-writing": THESIS_PROPOSAL_STEPS,
   "research-project-proposal-writing": RESEARCH_PROJECT_PROPOSAL_STEPS,
+  "proposal-editing": EDITING_STEPS,
+  "thesis-editing": EDITING_STEPS,
   "article-writing": ARTICLE_WRITING_STEPS,
 };
 
@@ -750,7 +759,7 @@ export function createPrivateDrfHandler({
             draft_id: string;
             customer_id: string;
           }>(
-            "select s.id, s.draft_id, s.customer_id from staged_files s left join order_drafts d on d.id = s.draft_id where d.id is null or coalesce(d.answers->'source_document'->>'staged_id', '') <> s.id",
+            "select s.id, s.draft_id, s.customer_id from staged_files s left join order_drafts d on d.id = s.draft_id where d.id is null or (coalesce(d.answers->'source_document'->>'staged_id', '') <> s.id and coalesce(d.answers->'comments'->>'staged_id', '') <> s.id)",
           );
           for (const row of orphans.rows) {
             const workId = randomUUID();
@@ -1339,7 +1348,10 @@ export function createPrivateDrfHandler({
             if (Number(row.version) !== version) {
               return Response.json({ outcome: "stale_version" }, { status: 409 });
             }
-            if (row.step !== field || field !== "source_document") {
+            if (
+              row.step !== field ||
+              (field !== "source_document" && field !== "comments")
+            ) {
               return Response.json({ outcome: "invalid_answer" }, { status: 422 });
             }
             if (!botToken) {
@@ -1428,7 +1440,7 @@ export function createPrivateDrfHandler({
               }
               let storedAnswer: unknown;
               if (staged) {
-                if (field !== "source_document") {
+                if (field !== "source_document" && field !== "comments") {
                   await release();
                   return { status: 422, outcome: "invalid_answer" };
                 }
@@ -1701,8 +1713,7 @@ export function createPrivateDrfHandler({
           }
           await tx.query("delete from order_drafts where customer_id = $1", [customerId]);
           const expiresAt = new Date(startedAt.getTime() + 60 * 60 * 1000);
-          const initialStep =
-            body.service === "article-writing" ? "source_document" : "university";
+          const initialStep = SERVICE_STEPS[body.service]?.[0] ?? "university";
           const draft = await tx.query<OrderDraftRow>(
             "insert into order_drafts (id, customer_id, service, version, step, started_at, expires_at) values ($1, $2, $3, 1, $4, $5, $6) returning id, customer_id, service, version, step, started_at, expires_at, answers, offer, quote",
             [randomUUID(), customerId, body.service, initialStep, startedAt, expiresAt],

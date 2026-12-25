@@ -395,7 +395,13 @@ export function createTelegramWebhookHandler({
         { text: string; options?: readonly string[]; skipLabel?: string }
       > = {
         source_document: {
-          text: "فایل پایان‌نامه خود را بارگذاری کنید",
+          text:
+            service === "proposal-editing"
+              ? "فایل پروپوزال خود را بارگذاری کنید"
+              : "فایل پایان‌نامه خود را بارگذاری کنید",
+        },
+        comments: {
+          text: "اصلاحات مدنظر خود را بنویسید یا در قالب فایل بارگذاری نمایید.",
         },
         university: {
           text: isResearchProject
@@ -737,7 +743,10 @@ export function createTelegramWebhookHandler({
           text: "لطفاً توضیحات اضافه را به صورت متن ارسال کنید. ارسال فایل یا تصویر در این مرحله پذیرفته نیست.",
         });
         await intakePrompt(message.chat.id, draft.step, draft.service);
-      } else if (draft && draft.step === "source_document") {
+      } else if (
+        draft &&
+        (draft.step === "source_document" || draft.step === "comments")
+      ) {
         const document =
           message.document && typeof message.document === "object"
             ? (message.document as Record<string, unknown>)
@@ -864,6 +873,8 @@ export function createTelegramWebhookHandler({
           if (
             (serviceCode === "thesis-proposal-writing" ||
               serviceCode === "research-project-proposal-writing" ||
+              serviceCode === "proposal-editing" ||
+              serviceCode === "thesis-editing" ||
               serviceCode === "article-writing") &&
             privateDrfBaseUrl &&
             workloadCredential &&
