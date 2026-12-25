@@ -311,15 +311,22 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
           version: number;
           incumbent_telegram_id: string;
           new_telegram_id: string;
+          expires_at: Date | string;
         }>(
-          "select status, version, incumbent_telegram_id, new_telegram_id from pending_transfers where approval_token = $1 and customer_id = $2",
+          "select status, version, incumbent_telegram_id, new_telegram_id, expires_at from pending_transfers where approval_token = $1 and customer_id = $2",
           [pendingAssociationId, customerId],
         );
         if (pending.rows.length === 0) {
           return 404;
         }
         const row = pending.rows[0];
-        if (row.status !== "pending" || Number(row.version) !== version) {
+        if (row.status !== "pending") {
+          return 409;
+        }
+        if (new Date(row.expires_at).getTime() <= now().getTime()) {
+          return 404;
+        }
+        if (Number(row.version) !== version) {
           return 409;
         }
         const linkedElsewhere = await tx.query(

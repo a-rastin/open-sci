@@ -278,7 +278,10 @@ export function createPrivateDrfHandler({
           [actorId],
         );
         if (association.rows.length > 0) {
-          return Response.json({ outcome: "customer_active" }, { status: 200 });
+          return Response.json(
+            { outcome: "customer_active", customer: { id: association.rows[0].customer_id } },
+            { status: 200 },
+          );
         }
         return Response.json({ outcome: "verification_required" }, { status: 200 });
       } catch {
