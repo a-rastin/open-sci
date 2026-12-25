@@ -6,10 +6,10 @@
 **Type:** decision
 **Status:** active
 **Evidence:** inferred
-**Source:** dev/specs/spec-02.md; dev/tickets/spec-02/ticket-01.md; src/price-catalog.ts; src/manager-dashboard.ts; src/telegram-webhook.ts; tests/tdd/spec-02-ticket-01-test-01.ts; tests/tdd/spec-02-ticket-01-test-02.ts; commit 2859692
+**Source:** dev/specs/spec-02.md; dev/tickets/spec-02/ticket-01.md; dev/tickets/spec-02/ticket-04.md; src/price-catalog.ts; src/manager-dashboard.ts; src/private-drf.ts; src/telegram-webhook.ts; tests/tdd/spec-02-ticket-01-test-01.ts; tests/tdd/spec-02-ticket-01-test-02.ts; tests/tdd/spec-02-ticket-04-test-02.ts; commits 2859692, 50e415e
 **Revisit when:** the Degree list or which services collect a Degree changes
 
-The two Degree-priced services (thesis proposal writing and thesis writing) store one independent `catalog_prices` row per Degree. The other four services store a single row with the sentinel Degree `all` at 800 Stars instead of five equal rows. Pricing display renders a single `all` row as one flat Standard/Rush total, and a Manager save without a `degree` field updates that `all` row.
+The two Degree-priced services (thesis proposal writing and thesis writing) store one independent `catalog_prices` row per Degree. The other four services store a single row with the sentinel Degree `all` at 800 Stars instead of five equal rows. Pricing display renders a single `all` row as one flat Standard/Rush total, a Manager save without a `degree` field updates that `all` row, and private DRF resolves a draft without a Degree to `all` when building its Price Offer.
 
 **Reason:** only thesis proposal writing and thesis writing make Degree part of intake and pricing; the remaining services have one price regardless of Degree. A sentinel keeps a flat service priced and updated in one place so its price cannot drift across five duplicate rows, and it keeps Degree out of services whose intake does not collect it. The specification and ticket confirm the initial 800-Star flat prices and independent Degree prices; the `all` sentinel representation is inferred from the implementation and tests.
 

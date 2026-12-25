@@ -65,7 +65,7 @@ name: index
 
 ## O
 
-- [Order intake](order-intake.md) — one live draft, expiry and discard cleanup, stale callback recovery, and text-only extra-details attachment rejection
+- [Order intake](order-intake.md) — one live draft, expiry and discard cleanup, stale callback and invalid-input prompt recovery, and text-only extra-details attachment rejection
 
 ## P
 

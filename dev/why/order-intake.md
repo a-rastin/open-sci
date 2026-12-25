@@ -32,6 +32,8 @@ At the `extra_details` step, Telegram documents and photos are rejected in Persi
 
 **Rejected alternative (inferred):** forward the attachment or its caption as an intake answer. Rejected because the step accepts text only and no private file staging exists for this flow yet.
 
+**Related:** [Failed intake input re-renders the current step prompt](#failed-intake-input-re-renders-the-current-step-prompt) adds prompt re-rendering after this rejection.
+
 ## Competing starts keep one live Order Draft
 
 **Id:** ab58adaf-9140-4e46-b66b-2aacc38fad05
@@ -76,3 +78,18 @@ Option and skip buttons embed their step (`intake:option:<step>:<index>`, `intak
 **Reason:** Telegram inline buttons outlive the step that emitted them, and applying an option by index alone would answer the wrong step or advance twice. Tagging the step makes replay fail closed, while re-reading the draft and re-presenting its current prompt recovers a Customer whose transient navigation hints were lost without rewinding progress or extending expiry. The specification requires stale callbacks and invalid answers neither to discard nor advance and loss of Valkey navigation hints not to rewind drafts; the step-tagged payload and prompt fallback are inferred from the implementation and tests.
 
 **Rejected alternative:** trust callback index alone (the previous behavior), which lets an old or duplicated button answer a later step. Also rejected: keep the current step in Valkey or process memory, which can be lost and is not authoritative, and discard the draft on a stale callback, which contradicts the requirement that mistaken or replayed input leaves the draft recoverable.
+
+## Failed intake input re-renders the current step prompt
+
+**Id:** 2c170b30-b7e1-453f-b155-54a4a3e8b443
+**Type:** decision
+**Status:** active
+**Evidence:** inferred
+**Source:** dev/user-requirements.md#shop-items; dev/specs/spec-02.md; dev/tickets/spec-02/ticket-04.md; src/telegram-webhook.ts; tests/tdd/spec-02-ticket-04-test-02.ts; tests/tdd/spec-02-ticket-04-test-03.ts; commits 963e422, ad7cebe
+**Revisit when:** the webhook tracks per-Customer navigation state or intake prompts no longer carry inline option and skip buttons
+
+When a current intake answer is rejected with 422 `invalid_answer` (for example a blank mandatory field, a skip on a mandatory field, an invalid option, or extra-details text over 500 words), the webhook re-sends the Persian prompt for the authoritative current step with its inline option or skip buttons instead of sending a generic invalid-answer message. When a document or photo is rejected at `extra_details`, it sends the Persian rejection message and then re-renders that same prompt with its skip button. The draft remains at the same step and version in both cases.
+
+**Reason:** the next valid action is still the current step, and the prompt is the only place the Customer sees the option buttons and the explicit skip button; a bare error or rejection text leaves a Customer who sent an attachment with no visible skip action and relies on an older prompt remaining at hand. Re-rendering the authoritative prompt restores both the recovery point and the controls, matching the stale-callback recovery behavior, without advancing or discarding the draft. The requirement that bad input and attachments leave the Customer at the same step is confirmed by the specification and ticket; replacing the generic error text with prompt re-rendering and re-rendering after attachment rejection are inferred from the implementation and tests.
+
+**Rejected alternative (inferred):** keep the generic reply and only acknowledge a rejected attachment in text. Rejected because the Customer would lose the visible option and skip controls for the step that is still active, especially after an attachment rejection at the optional extra-details step.
