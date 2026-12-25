@@ -2,6 +2,8 @@ export type TelegramWebhookOptions = {
   webhookSecret: string;
   botToken?: string;
   publicChannelId?: string;
+  privateDrfBaseUrl?: string;
+  workloadCredential?: string;
 };
 
 async function callTelegram(
@@ -23,6 +25,8 @@ export function createTelegramWebhookHandler({
   webhookSecret,
   botToken,
   publicChannelId,
+  privateDrfBaseUrl,
+  workloadCredential,
 }: TelegramWebhookOptions) {
   return async function handleWebhook(request: Request): Promise<Response> {
     if (
@@ -33,10 +37,12 @@ export function createTelegramWebhookHandler({
     }
 
     const update = (await request.json()) as {
+      update_id?: number;
       message?: {
         text?: string;
         from?: { id: number };
         chat?: { id: number; type?: string };
+        contact?: { user_id?: number; phone_number?: string };
       };
       callback_query?: {
         data?: string;
@@ -54,6 +60,60 @@ export function createTelegramWebhookHandler({
       await callTelegram(botToken, "sendMessage", {
         chat_id: callbackQuery.message.chat.id,
         text: "کاربر گرامی، برای ارتباط با پشتیبانی با آی‌دی زیر در تماس باشید: @open_science_admin",
+      });
+      return new Response(null, { status: 200 });
+    }
+
+    if (
+      message?.chat?.type === "private" &&
+      message.chat &&
+      message.from &&
+      message.contact &&
+      message.contact.user_id === message.from.id &&
+      typeof message.contact.phone_number === "string" &&
+      typeof update.update_id === "number" &&
+      privateDrfBaseUrl &&
+      workloadCredential
+    ) {
+      let text =
+        "در حال حاضر امکان بررسی شماره تماس وجود ندارد. لطفاً بعداً تلاش کنید.";
+      try {
+        const response = await fetch(
+          `${privateDrfBaseUrl}/private/v1/customer-identity/verify-contact`,
+          {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: `Bearer ${workloadCredential}`,
+              "Idempotency-Key": `${update.update_id}:verify-contact`,
+            },
+            body: JSON.stringify({
+              update_id: update.update_id,
+              action: "verify-contact",
+              actor: { telegram_id: message.from.id },
+              chat: { id: message.chat.id, type: "private" },
+              contact: {
+                user_id: message.contact.user_id,
+                phone_number: message.contact.phone_number,
+              },
+            }),
+          },
+        );
+        const body = (await response.json().catch(() => null)) as {
+          outcome?: string;
+        } | null;
+        if (response.ok && body?.outcome === "customer_active") {
+          text = "شماره تماس شما با موفقیت تأیید شد.";
+        } else if (response.status === 409 && body?.outcome === "conflict") {
+          text =
+            "امکان تأیید این شماره تماس وجود ندارد. لطفاً با پشتیبانی در تماس باشید.";
+        }
+      } catch {
+        // Keep the safe generic response.
+      }
+      await callTelegram(botToken, "sendMessage", {
+        chat_id: message.chat.id,
+        text,
       });
       return new Response(null, { status: 200 });
     }
