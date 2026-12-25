@@ -136,7 +136,7 @@ export function createPrivateDrfHandler({
       [phone],
     );
     if (existingCustomer.rows.length > 0) {
-      return conflictResult;
+      return { status: 202, outcome: "transfer_pending", customerId: null };
     }
 
     const customerId = randomUUID();
@@ -158,6 +158,9 @@ export function createPrivateDrfHandler({
   };
 
   const respond = (result: MutationResult): Response => {
+    if (result.outcome === "transfer_pending") {
+      return Response.json({ outcome: "transfer_pending" }, { status: 202 });
+    }
     if (result.status === 409 || !result.customerId) {
       return Response.json({ outcome: "conflict" }, { status: 409 });
     }
