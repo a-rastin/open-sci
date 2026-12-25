@@ -70,62 +70,67 @@ export function createTelegramWebhookHandler({
 
     if (
       message?.chat?.type === "private" &&
-      message.text?.split(/\s+/)[0] === "/start" &&
+      message.text?.startsWith("/") &&
       message.from &&
       message.chat
     ) {
-      let isMember = false;
-      const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 15_000);
-      try {
-        const membership = await callTelegram(
-          botToken,
-          "getChatMember",
-          {
-            chat_id: publicChannelId,
-            user_id: message.from.id,
-          },
-          controller.signal,
-        );
-        const result = membership.result as
-          | { status?: string; is_member?: boolean }
-          | undefined;
-        isMember =
-          membership.ok &&
-          (["member", "administrator", "creator"].includes(result?.status ?? "") ||
-            (result?.status === "restricted" && result.is_member === true));
-      } catch {
-        isMember = false;
-      } finally {
-        clearTimeout(timeout);
-      }
+      const command = message.text.split(/\s+/)[0];
+      if (command !== "/support" && command !== "/paysupport") {
+        let isMember = false;
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 15_000);
+        try {
+          const membership = await callTelegram(
+            botToken,
+            "getChatMember",
+            {
+              chat_id: publicChannelId,
+              user_id: message.from.id,
+            },
+            controller.signal,
+          );
+          const result = membership.result as
+            | { status?: string; is_member?: boolean }
+            | undefined;
+          isMember =
+            membership.ok &&
+            (["member", "administrator", "creator"].includes(result?.status ?? "") ||
+              (result?.status === "restricted" && result.is_member === true));
+        } catch {
+          isMember = false;
+        } finally {
+          clearTimeout(timeout);
+        }
 
-      if (isMember) {
-        await callTelegram(botToken, "sendMessage", {
-          chat_id: message.chat.id,
-          text: "منوی فروشگاه",
-          reply_markup: {
-            inline_keyboard: [
-              [
-                { text: "🛒 فروشگاه", callback_data: "shop" },
-                { text: "📦 سفارش‌های من", callback_data: "orders" },
-              ],
-              [
-                { text: "💰 کیف پول", callback_data: "wallet" },
-                { text: "🎟 کد دعوت", callback_data: "referral" },
-              ],
-              [
-                { text: "🏷 قیمت‌ها", callback_data: "prices" },
-                { text: "💬 پشتیبانی", callback_data: "support" },
-              ],
-            ],
-          },
-        });
-      } else {
-        await callTelegram(botToken, "sendMessage", {
-          chat_id: message.chat.id,
-          text: "برای استفاده از ربات، ابتدا عضو کانال عمومی ما شوید و سپس دوباره /start را بزنید.",
-        });
+        if (isMember) {
+          if (command === "/start" || command === "/purchase") {
+            await callTelegram(botToken, "sendMessage", {
+              chat_id: message.chat.id,
+              text: "منوی فروشگاه",
+              reply_markup: {
+                inline_keyboard: [
+                  [
+                    { text: "🛒 فروشگاه", callback_data: "shop" },
+                    { text: "📦 سفارش‌های من", callback_data: "orders" },
+                  ],
+                  [
+                    { text: "💰 کیف پول", callback_data: "wallet" },
+                    { text: "🎟 کد دعوت", callback_data: "referral" },
+                  ],
+                  [
+                    { text: "🏷 قیمت‌ها", callback_data: "prices" },
+                    { text: "💬 پشتیبانی", callback_data: "support" },
+                  ],
+                ],
+              },
+            });
+          }
+        } else {
+          await callTelegram(botToken, "sendMessage", {
+            chat_id: message.chat.id,
+            text: "برای استفاده از ربات، ابتدا عضو کانال عمومی ما شوید و سپس دوباره /start را بزنید.",
+          });
+        }
       }
     }
 
