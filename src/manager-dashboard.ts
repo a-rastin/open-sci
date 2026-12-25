@@ -74,9 +74,10 @@ const readCookie = (request: Request, name: string): string | null => {
 };
 
 const IDLE_TIMEOUT_MS = 30 * 60_000;
+const ABSOLUTE_TIMEOUT_MS = 8 * 60 * 60_000;
 
 export const createManagerDashboard = ({ managers, prices = [], now }: ManagerDashboardOptions) => {
-  const sessions = new Map<string, { name: string; lastActivityAt: number }>();
+  const sessions = new Map<string, { name: string; signedInAt: number; lastActivityAt: number }>();
   const priceEntries = prices.map((entry) => ({ ...entry }));
 
   const signIn = async (request: Request): Promise<Response> => {
@@ -102,7 +103,8 @@ export const createManagerDashboard = ({ managers, prices = [], now }: ManagerDa
 
     const token = randomBytes(32).toString("base64url");
     const csrfToken = randomBytes(32).toString("base64url");
-    sessions.set(token, { name: manager.name, lastActivityAt: now().getTime() });
+    const signedInAt = now().getTime();
+    sessions.set(token, { name: manager.name, signedInAt, lastActivityAt: signedInAt });
     const headers = new Headers();
     headers.append("set-cookie", `manager_session=${token}; Path=/; HttpOnly; Secure; SameSite=Lax`);
     headers.append("set-cookie", `manager_csrf=${csrfToken}; Path=/; Secure; SameSite=Lax`);
@@ -113,7 +115,10 @@ export const createManagerDashboard = ({ managers, prices = [], now }: ManagerDa
     const token = readCookie(request, "manager_session");
     const session = token ? sessions.get(token) : undefined;
     const currentTime = now().getTime();
-    if (session && currentTime - session.lastActivityAt >= IDLE_TIMEOUT_MS) {
+    if (
+      session &&
+      (currentTime - session.lastActivityAt >= IDLE_TIMEOUT_MS || currentTime - session.signedInAt >= ABSOLUTE_TIMEOUT_MS)
+    ) {
       if (token) sessions.delete(token);
       return new Response(null, { status: 401 });
     }
