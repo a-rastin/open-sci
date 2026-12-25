@@ -196,13 +196,35 @@ const EDITING_STEPS = [
   "price_offer",
 ] as const;
 
+const THESIS_WRITING_STEPS = [
+  "university",
+  "degree",
+  "major",
+  "proposal",
+  "findings_chapter",
+  "findings_chapter_file",
+  "study_data_available",
+  "study_data_file",
+  "synthetic_data",
+  "price_offer",
+] as const;
+
 const SERVICE_STEPS: Record<string, readonly string[]> = {
   "thesis-proposal-writing": THESIS_PROPOSAL_STEPS,
   "research-project-proposal-writing": RESEARCH_PROJECT_PROPOSAL_STEPS,
   "proposal-editing": EDITING_STEPS,
   "thesis-editing": EDITING_STEPS,
   "article-writing": ARTICLE_WRITING_STEPS,
+  "thesis-writing": THESIS_WRITING_STEPS,
 };
+
+const FILE_ANSWER_STEPS = new Set([
+  "source_document",
+  "comments",
+  "proposal",
+  "findings_chapter_file",
+  "study_data_file",
+]);
 
 const MAX_SOURCE_FILE_BYTES = 20 * 1024 * 1024;
 
@@ -449,8 +471,17 @@ const validateAnswer = (
   if (trimmed.length === 0) {
     return { valid: false, stored: null };
   }
-  if (step === "source_document") {
+  if (FILE_ANSWER_STEPS.has(step)) {
     return { valid: false, stored: null };
+  }
+  if (step === "findings_chapter" || step === "study_data_available") {
+    return {
+      valid: value === "yes" || value === "no",
+      stored: value,
+    };
+  }
+  if (step === "synthetic_data") {
+    return { valid: value === "yes", stored: value };
   }
   if (step === "degree") {
     return { valid: value in DEGREE_LABELS, stored: value };
@@ -759,7 +790,7 @@ export function createPrivateDrfHandler({
             draft_id: string;
             customer_id: string;
           }>(
-            "select s.id, s.draft_id, s.customer_id from staged_files s left join order_drafts d on d.id = s.draft_id where d.id is null or (coalesce(d.answers->'source_document'->>'staged_id', '') <> s.id and coalesce(d.answers->'comments'->>'staged_id', '') <> s.id)",
+            "select s.id, s.draft_id, s.customer_id from staged_files s left join order_drafts d on d.id = s.draft_id where d.id is null or (coalesce(d.answers->'source_document'->>'staged_id', '') <> s.id and coalesce(d.answers->'comments'->>'staged_id', '') <> s.id and coalesce(d.answers->'proposal'->>'staged_id', '') <> s.id and coalesce(d.answers->'findings_chapter_file'->>'staged_id', '') <> s.id and coalesce(d.answers->'study_data_file'->>'staged_id', '') <> s.id)",
           );
           for (const row of orphans.rows) {
             const workId = randomUUID();
@@ -1348,10 +1379,7 @@ export function createPrivateDrfHandler({
             if (Number(row.version) !== version) {
               return Response.json({ outcome: "stale_version" }, { status: 409 });
             }
-            if (
-              row.step !== field ||
-              (field !== "source_document" && field !== "comments")
-            ) {
+            if (row.step !== field || !FILE_ANSWER_STEPS.has(field)) {
               return Response.json({ outcome: "invalid_answer" }, { status: 422 });
             }
             if (!botToken) {
@@ -1440,7 +1468,7 @@ export function createPrivateDrfHandler({
               }
               let storedAnswer: unknown;
               if (staged) {
-                if (field !== "source_document" && field !== "comments") {
+                if (!FILE_ANSWER_STEPS.has(field)) {
                   await release();
                   return { status: 422, outcome: "invalid_answer" };
                 }
@@ -1470,12 +1498,31 @@ export function createPrivateDrfHandler({
               }
               const steps = SERVICE_STEPS[row.service] ?? THESIS_PROPOSAL_STEPS;
               const stepIndex = steps.indexOf(field);
-              const nextStep = steps[stepIndex + 1];
               const currentAnswers =
                 typeof row.answers === "string"
                   ? (JSON.parse(row.answers) as Record<string, unknown>)
                   : (row.answers ?? {});
               const answers = { ...currentAnswers, [field]: storedAnswer };
+              let nextStep = steps[stepIndex + 1];
+              if (row.service === "thesis-writing") {
+                if (field === "findings_chapter") {
+                  nextStep =
+                    answers.findings_chapter === "yes"
+                      ? "findings_chapter_file"
+                      : "study_data_available";
+                } else if (field === "study_data_available") {
+                  nextStep =
+                    answers.study_data_available === "yes"
+                      ? "study_data_file"
+                      : "synthetic_data";
+                } else if (
+                  field === "findings_chapter_file" ||
+                  field === "study_data_file" ||
+                  field === "synthetic_data"
+                ) {
+                  nextStep = "price_offer";
+                }
+              }
               const newVersion = Number(row.version) + 1;
               let offerJson: string | null = null;
               if (nextStep === "price_offer") {

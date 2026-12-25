@@ -413,6 +413,21 @@ export function createTelegramWebhookHandler({
           options: Object.keys(DEGREE_LABELS),
         },
         major: { text: "نام رشته تحصیلی خود را وارد کنید" },
+        proposal: { text: "فایل پروپوزال خود را بارگذاری کنید" },
+        findings_chapter: {
+          text: "آیا فصل یافته‌های پایان‌نامه شما نوشته شده است؟",
+          options: ["بله", "خیر"],
+        },
+        findings_chapter_file: { text: "فایل فصل یافته‌ها را ارسال کنید." },
+        study_data_available: {
+          text: "آیا داده‌های مطالعه شما آماده می‌باشد؟",
+          options: ["بله", "خیر"],
+        },
+        study_data_file: { text: "داده‌های مطالعه را ارسال کنید." },
+        synthetic_data: {
+          text: "تمایل دارید که برای مطالعه شما از داده‌های سنتتیک استفاده شود؟",
+          options: ["بله"],
+        },
         title: {
           text: isResearchProject
             ? "عنوان طرح تحقیقاتی را وارد کنید"
@@ -745,7 +760,13 @@ export function createTelegramWebhookHandler({
         await intakePrompt(message.chat.id, draft.step, draft.service);
       } else if (
         draft &&
-        (draft.step === "source_document" || draft.step === "comments")
+        [
+          "source_document",
+          "comments",
+          "proposal",
+          "findings_chapter_file",
+          "study_data_file",
+        ].includes(draft.step)
       ) {
         const document =
           message.document && typeof message.document === "object"
@@ -875,6 +896,7 @@ export function createTelegramWebhookHandler({
               serviceCode === "research-project-proposal-writing" ||
               serviceCode === "proposal-editing" ||
               serviceCode === "thesis-editing" ||
+              serviceCode === "thesis-writing" ||
               serviceCode === "article-writing") &&
             privateDrfBaseUrl &&
             workloadCredential &&
@@ -951,7 +973,12 @@ export function createTelegramWebhookHandler({
                   ? Object.keys(DEGREE_LABELS)
                   : draft.step === "study_type"
                     ? [...STUDY_TYPES]
-                    : [];
+                    : draft.step === "findings_chapter" ||
+                        draft.step === "study_data_available"
+                      ? ["yes", "no"]
+                      : draft.step === "synthetic_data"
+                        ? ["yes"]
+                        : [];
               const value = options[index];
               if (typeof value === "string") {
                 await sendIntakeAnswer({
