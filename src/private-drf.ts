@@ -343,6 +343,10 @@ export function createPrivateDrfHandler({
             [pending.rows[0].new_telegram_id, customerId],
           );
           await tx.query(
+            "update pending_transfers set status = 'invalidated' where status = 'pending' and customer_id = $2 and incumbent_telegram_id = $3 and approval_token <> $1",
+            [approvalToken, customerId, actorId],
+          );
+          await tx.query(
             "update pending_transfers set status = 'used' where approval_token = $1",
             [approvalToken],
           );
