@@ -14,6 +14,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) · Versioning: 
 ### Added
 - **[manager-auth]** Password+TOTP Manager sign-in with secure cookies, permissions, CSRF, 30-minute idle/8-hour absolute session expiry, sign-in rate limiting, operator-assisted MFA recovery, offboarding session revocation, and file access scoped to owning Order/Revision Request routes. (`src/manager-dashboard.ts`, `createManagerDashboard`, `offboardManager`, `recoverManagerMfa`)
 - **[shop-entry]** Public Telegram webhook with secret validation, membership-gated Persian shop menu, membership-independent Support commands, and fail-closed membership checks. (`src/telegram-webhook.ts`, `createTelegramWebhookHandler`)
+- **[customer-verification]** Private-chat own-contact verification via workload-authenticated private DRF with E.164 normalization, PostgreSQL uniqueness/active-association constraints, durable update/action idempotency, per-actor ingress limits, and public ingress exposing only webhook and Manager routes. (`src/private-drf.ts`, `createPrivateDrfHandler`; `src/public-ingress.ts`, `createPublicIngress`; `src/telegram-webhook.ts`, `createTelegramWebhookHandler`)
 - **[scope]** Short description of new capability. (`path/to/file.ext`, `SymbolName`)
 
 ### Changed
