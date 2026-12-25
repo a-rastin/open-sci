@@ -44,6 +44,8 @@ const credentialsMatch = (authorization: string, expected: string): boolean => {
   return timingSafeEqual(suppliedDigest, expectedDigest);
 };
 
+class ConflictError extends Error {}
+
 const SCHEMA = `
   create table if not exists customers (
     id text primary key,
@@ -54,6 +56,10 @@ const SCHEMA = `
     telegram_id bigint primary key,
     customer_id text not null references customers(id),
     active boolean not null default true,
+    created_at timestamptz not null default now()
+  );
+  create table if not exists idempotency_keys (
+    idempotency_key text primary key,
     created_at timestamptz not null default now()
   );
 `;
@@ -100,31 +106,58 @@ export function createPrivateDrfHandler({ workloadCredential, database }: Privat
 
     await ensureSchema();
 
-    const result = await database.transaction(async (tx) => {
-      const association = await tx.query<{ customer_id: string }>(
-        "select customer_id from customer_associations where telegram_id = $1 and active = true",
-        [actorId],
-      );
-      if (association.rows.length > 0) {
-        return { customerId: association.rows[0].customer_id, conflict: false };
-      }
+    const idempotencyKey = request.headers.get("idempotency-key");
+    const result = await database
+      .transaction(async (tx) => {
+        if (idempotencyKey) {
+          const reserved = await tx.query(
+            "insert into idempotency_keys (idempotency_key) values ($1) on conflict (idempotency_key) do nothing returning idempotency_key",
+            [idempotencyKey],
+          );
+          if (reserved.rows.length === 0) {
+            throw new ConflictError();
+          }
+        }
 
-      const existingCustomer = await tx.query<{ id: string }>(
-        "select id from customers where phone = $1",
-        [phone],
-      );
-      if (existingCustomer.rows.length > 0) {
-        return { customerId: null, conflict: true };
-      }
+        const association = await tx.query<{ customer_id: string }>(
+          "select customer_id from customer_associations where telegram_id = $1 and active = true",
+          [actorId],
+        );
+        if (association.rows.length > 0) {
+          return { customerId: association.rows[0].customer_id, conflict: false };
+        }
 
-      const customerId = randomUUID();
-      await tx.query("insert into customers (id, phone) values ($1, $2)", [customerId, phone]);
-      await tx.query(
-        "insert into customer_associations (telegram_id, customer_id) values ($1, $2)",
-        [actorId, customerId],
-      );
-      return { customerId, conflict: false };
-    });
+        const existingCustomer = await tx.query<{ id: string }>(
+          "select id from customers where phone = $1",
+          [phone],
+        );
+        if (existingCustomer.rows.length > 0) {
+          throw new ConflictError();
+        }
+
+        const customerId = randomUUID();
+        const insertedCustomer = await tx.query(
+          "insert into customers (id, phone) values ($1, $2) on conflict (phone) do nothing returning id",
+          [customerId, phone],
+        );
+        if (insertedCustomer.rows.length === 0) {
+          throw new ConflictError();
+        }
+        const insertedAssociation = await tx.query(
+          "insert into customer_associations (telegram_id, customer_id) values ($1, $2) on conflict (telegram_id) do nothing returning telegram_id",
+          [actorId, customerId],
+        );
+        if (insertedAssociation.rows.length === 0) {
+          throw new ConflictError();
+        }
+        return { customerId, conflict: false };
+      })
+      .catch((error: unknown) => {
+        if (error instanceof ConflictError) {
+          return { customerId: null, conflict: true };
+        }
+        throw error;
+      });
 
     if (result.conflict || !result.customerId) {
       return Response.json({ outcome: "conflict" }, { status: 409 });
