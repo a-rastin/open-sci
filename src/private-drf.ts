@@ -34,7 +34,24 @@ type StoredIdempotencyRow = {
   outcome: string | null;
   customer_id: string | null;
   approval_token: string | null;
+  attempt_id: string | null;
 };
+
+type CommerceAttemptRow = {
+  id: string;
+  status: string;
+  customer_id: string;
+  payer_telegram_id: number | string;
+  destination_chat_id: number | string;
+};
+
+const attemptView = (row: CommerceAttemptRow) => ({
+  id: row.id,
+  status: row.status,
+  customer_id: row.customer_id,
+  payer_telegram_id: Number(row.payer_telegram_id),
+  destination_chat_id: Number(row.destination_chat_id),
+});
 
 type Tx = {
   query<T>(query: string, params?: unknown[]): Promise<{ rows: T[] }>;
@@ -92,6 +109,15 @@ const SCHEMA = `
   alter table idempotency_keys add column if not exists outcome text;
   alter table idempotency_keys add column if not exists customer_id text;
   alter table idempotency_keys add column if not exists approval_token text;
+  alter table idempotency_keys add column if not exists attempt_id text;
+  create table if not exists commerce_attempts (
+    id text primary key,
+    customer_id text not null references customers(id),
+    payer_telegram_id bigint not null,
+    destination_chat_id bigint not null,
+    status text not null default 'unpaid',
+    created_at timestamptz not null default now()
+  );
   create table if not exists pending_transfers (
     approval_token text primary key,
     customer_id text not null references customers(id),
@@ -219,7 +245,9 @@ export function createPrivateDrfHandler({
       request.method !== "POST" ||
       (url.pathname !== "/private/v1/customer-identity/verify-contact" &&
         url.pathname !== "/private/v1/customer-identity/authorize" &&
-        url.pathname !== "/private/v1/customer-identity/approve-transfer")
+        url.pathname !== "/private/v1/customer-identity/approve-transfer" &&
+        url.pathname !== "/private/v1/customer-identity/open-commerce-attempt" &&
+        url.pathname !== "/private/v1/customer-identity/read-commerce-attempt")
     ) {
       return new Response(null, { status: 404 });
     }
@@ -353,6 +381,10 @@ export function createPrivateDrfHandler({
             [pending.rows[0].new_telegram_id, customerId],
           );
           await tx.query(
+            "update commerce_attempts set status = 'ineligible' where status = 'unpaid' and customer_id = $1 and payer_telegram_id = $2",
+            [customerId, actorId],
+          );
+          await tx.query(
             "update pending_transfers set status = 'invalidated' where status = 'pending' and customer_id = $2 and incumbent_telegram_id = $3 and approval_token <> $1",
             [approvalToken, customerId, actorId],
           );
@@ -379,6 +411,137 @@ export function createPrivateDrfHandler({
         }
         if (result.status === 404) {
           return Response.json({ outcome: "not_found" }, { status: 404 });
+        }
+        return Response.json({ outcome: "conflict" }, { status: 409 });
+      } catch {
+        return Response.json({ outcome: "dependency_unavailable" }, { status: 503 });
+      }
+    }
+
+    if (url.pathname === "/private/v1/customer-identity/read-commerce-attempt") {
+      let body: VerifyContactBody & { attempt_id?: unknown };
+      try {
+        body = (await request.json()) as VerifyContactBody & { attempt_id?: unknown };
+      } catch {
+        return Response.json({ outcome: "invalid_request" }, { status: 422 });
+      }
+      if (
+        body.action !== "read-commerce-attempt" ||
+        typeof body.attempt_id !== "string" ||
+        body.attempt_id.length === 0
+      ) {
+        return Response.json({ outcome: "invalid_request" }, { status: 422 });
+      }
+      try {
+        await ensureSchema();
+        const attempt = await database.query<CommerceAttemptRow>(
+          "select id, status, customer_id, payer_telegram_id, destination_chat_id from commerce_attempts where id = $1",
+          [body.attempt_id],
+        );
+        if (attempt.rows.length === 0) {
+          return Response.json({ outcome: "not_found" }, { status: 404 });
+        }
+        return Response.json(
+          { outcome: "attempt_read", attempt: attemptView(attempt.rows[0]) },
+          { status: 200 },
+        );
+      } catch {
+        return Response.json({ outcome: "dependency_unavailable" }, { status: 503 });
+      }
+    }
+
+    if (url.pathname === "/private/v1/customer-identity/open-commerce-attempt") {
+      let body: VerifyContactBody;
+      try {
+        body = (await request.json()) as VerifyContactBody;
+      } catch {
+        return Response.json({ outcome: "invalid_request" }, { status: 422 });
+      }
+      const actorId = body.actor?.telegram_id;
+      if (
+        body.action !== "open-commerce-attempt" ||
+        typeof actorId !== "number" ||
+        !Number.isSafeInteger(actorId) ||
+        body.chat?.type !== "private" ||
+        body.chat?.id !== actorId ||
+        typeof body.update_id !== "number" ||
+        !Number.isSafeInteger(body.update_id)
+      ) {
+        return Response.json({ outcome: "invalid_request" }, { status: 422 });
+      }
+      const idempotencyKey = request.headers.get("idempotency-key");
+      const expectedIdempotencyKey = `${body.update_id}:open-commerce-attempt`;
+      if (!idempotencyKey || idempotencyKey !== expectedIdempotencyKey) {
+        return Response.json({ outcome: "invalid_idempotency_key" }, { status: 422 });
+      }
+      const requestHash = createHash("sha256")
+        .update(JSON.stringify([body.update_id, body.action, actorId, body.chat?.id, body.chat?.type]))
+        .digest("hex");
+      type AttemptResult = {
+        status: number;
+        outcome: string;
+        attempt?: ReturnType<typeof attemptView>;
+      };
+      try {
+        await ensureSchema();
+        const result = await database.transaction(
+          async (tx): Promise<AttemptResult> => {
+            const reserved = await tx.query(
+              "insert into idempotency_keys (idempotency_key, request_hash) values ($1, $2) on conflict (idempotency_key) do nothing returning idempotency_key",
+              [idempotencyKey, requestHash],
+            );
+            if (reserved.rows.length === 0) {
+              const existing = await tx.query<StoredIdempotencyRow>(
+                "select request_hash, status, outcome, customer_id, approval_token, attempt_id from idempotency_keys where idempotency_key = $1",
+                [idempotencyKey],
+              );
+              const stored = existing.rows[0];
+              if (!stored || !sameRequest(stored, requestHash)) {
+                return { status: 409, outcome: "conflict" };
+              }
+              if (!stored.attempt_id) {
+                return conflictResult;
+              }
+              const replay = await tx.query<CommerceAttemptRow>(
+                "select id, status, customer_id, payer_telegram_id, destination_chat_id from commerce_attempts where id = $1",
+                [stored.attempt_id],
+              );
+              return {
+                status: stored.status ?? 409,
+                outcome: stored.outcome ?? "conflict",
+                attempt: replay.rows[0] ? attemptView(replay.rows[0]) : undefined,
+              };
+            }
+            const association = await tx.query<{ customer_id: string }>(
+              "select customer_id from customer_associations where telegram_id = $1 and active = true",
+              [actorId],
+            );
+            if (association.rows.length === 0) {
+              await tx.query("delete from idempotency_keys where idempotency_key = $1", [
+                idempotencyKey,
+              ]);
+              return { status: 403, outcome: "forbidden" };
+            }
+            const attemptId = randomUUID();
+            const attempt = await tx.query<CommerceAttemptRow>(
+              "insert into commerce_attempts (id, customer_id, payer_telegram_id, destination_chat_id, status) values ($1, $2, $3, $4, 'unpaid') returning id, status, customer_id, payer_telegram_id, destination_chat_id",
+              [attemptId, association.rows[0].customer_id, actorId, body.chat?.id],
+            );
+            await tx.query(
+              "update idempotency_keys set status = $2, outcome = $3, customer_id = $4, attempt_id = $5 where idempotency_key = $1",
+              [idempotencyKey, 200, "attempt_open", association.rows[0].customer_id, attemptId],
+            );
+            return { status: 200, outcome: "attempt_open", attempt: attemptView(attempt.rows[0]) };
+          },
+        );
+        if (result.outcome === "attempt_open") {
+          return Response.json(
+            { outcome: "attempt_open", attempt: result.attempt },
+            { status: 200 },
+          );
+        }
+        if (result.status === 403) {
+          return Response.json({ outcome: "forbidden" }, { status: 403 });
         }
         return Response.json({ outcome: "conflict" }, { status: 409 });
       } catch {
