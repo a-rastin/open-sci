@@ -763,6 +763,19 @@ export function createPrivateDrfHandler({
                 await release();
                 return { status: 409, outcome: "stale_version" };
               }
+              const existingQuote = parseJsonValue(row.quote);
+              if (existingQuote && typeof existingQuote === "object") {
+                await tx.query(
+                  "update idempotency_keys set status = $2, outcome = $3, customer_id = $4, draft_id = $5 where idempotency_key = $1",
+                  [idempotencyKey, 200, "quote_locked", customerId, draftId],
+                );
+                return {
+                  status: 200,
+                  outcome: "quote_locked",
+                  draft: draftView(row),
+                  quote: existingQuote,
+                };
+              }
               const currentOffer = parseJsonValue(row.offer) as
                 | {
                     alternatives?: {
@@ -813,6 +826,7 @@ export function createPrivateDrfHandler({
                 draft_id: draftId,
                 draft_version: Number(row.version),
                 service: row.service,
+                degree: terms.degree,
                 option,
                 total: selected.total,
                 delivery_days: selected.delivery_days,
