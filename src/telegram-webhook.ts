@@ -394,6 +394,9 @@ export function createTelegramWebhookHandler({
         string,
         { text: string; options?: readonly string[]; skipLabel?: string }
       > = {
+        source_document: {
+          text: "فایل پایان‌نامه خود را بارگذاری کنید",
+        },
         university: {
           text: isResearchProject
             ? "نام دانشگاه محل انجام مطالعه را وارد کنید"
@@ -734,6 +737,91 @@ export function createTelegramWebhookHandler({
           text: "لطفاً توضیحات اضافه را به صورت متن ارسال کنید. ارسال فایل یا تصویر در این مرحله پذیرفته نیست.",
         });
         await intakePrompt(message.chat.id, draft.step, draft.service);
+      } else if (draft && draft.step === "source_document") {
+        const document =
+          message.document && typeof message.document === "object"
+            ? (message.document as Record<string, unknown>)
+            : null;
+        if (typeof document?.file_id === "string" && document.file_id.length > 0) {
+          let accepted = false;
+          try {
+            const response = await fetch(`${privateDrfBaseUrl}/private/v1/intake`, {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                Authorization: `Bearer ${workloadCredential}`,
+                "Idempotency-Key": `${update.update_id}:answer-intake`,
+              },
+              body: JSON.stringify({
+                update_id: update.update_id,
+                action: "answer-intake",
+                actor: { telegram_id: message.from.id },
+                chat: { id: message.chat.id, type: "private" },
+                draft_id: draft.id,
+                version: draft.version,
+                field: draft.step,
+                file: {
+                  file_id: document.file_id,
+                  file_unique_id: document.file_unique_id,
+                  file_name: document.file_name,
+                  mime_type: document.mime_type,
+                  file_size: document.file_size,
+                },
+              }),
+            });
+            const body = (await response.json().catch(() => null)) as {
+              outcome?: string;
+              draft?: {
+                id?: string;
+                step?: string;
+                version?: number;
+                service?: string;
+                offer?: PriceOffer;
+              };
+            } | null;
+            if (
+              response.ok &&
+              body?.outcome === "answer_accepted" &&
+              body.draft?.step
+            ) {
+              accepted = true;
+              if (
+                body.draft.step === "price_offer" &&
+                body.draft.id &&
+                typeof body.draft.version === "number" &&
+                body.draft.offer
+              ) {
+                await sendOfferPresentation(
+                  message.chat.id,
+                  body.draft.id,
+                  body.draft.version,
+                  body.draft.offer,
+                );
+              } else {
+                await intakePrompt(
+                  message.chat.id,
+                  body.draft.step,
+                  body.draft.service ?? draft.service,
+                );
+              }
+            }
+          } catch {
+            accepted = false;
+          }
+          if (!accepted) {
+            await callTelegram(botToken, "sendMessage", {
+              chat_id: message.chat.id,
+              text: "فایل ارسالی نامعتبر است. لطفاً دوباره تلاش کنید.",
+            });
+            await intakePrompt(message.chat.id, draft.step, draft.service);
+          }
+        } else {
+          await callTelegram(botToken, "sendMessage", {
+            chat_id: message.chat.id,
+            text: "فایل ارسالی نامعتبر است. لطفاً دوباره تلاش کنید.",
+          });
+          await intakePrompt(message.chat.id, draft.step, draft.service);
+        }
       }
       return new Response(null, { status: 200 });
     }
@@ -775,7 +863,8 @@ export function createTelegramWebhookHandler({
         if (await isMemberOfPublicChannel(actorId)) {
           if (
             (serviceCode === "thesis-proposal-writing" ||
-              serviceCode === "research-project-proposal-writing") &&
+              serviceCode === "research-project-proposal-writing" ||
+              serviceCode === "article-writing") &&
             privateDrfBaseUrl &&
             workloadCredential &&
             typeof update.update_id === "number"
@@ -799,9 +888,14 @@ export function createTelegramWebhookHandler({
                 });
                 const body = (await response.json().catch(() => null)) as {
                   outcome?: string;
+                  draft?: { step?: string };
                 } | null;
                 if (response.ok && body?.outcome === "draft_started") {
-                  await intakePrompt(chatId, "university", serviceCode);
+                  await intakePrompt(
+                    chatId,
+                    body.draft?.step ?? "university",
+                    serviceCode,
+                  );
                 } else if (response.status === 403) {
                   await sendVerificationInstructions(chatId);
                 }

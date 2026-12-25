@@ -9,6 +9,7 @@ type PrivateDrfHandlerOptions = {
   ingressLimit?: { limit: number; windowMs: number };
   now?: () => Date;
   enqueueWork?: (workId: string) => void | Promise<void>;
+  botToken?: string;
 };
 
 type VerifyContactBody = {
@@ -36,6 +37,13 @@ type VerifyContactBody = {
   value?: unknown;
   skip?: unknown;
   option?: unknown;
+  file?: {
+    file_id?: unknown;
+    file_unique_id?: unknown;
+    file_name?: unknown;
+    mime_type?: unknown;
+    file_size?: unknown;
+  };
 };
 
 type MutationResult = {
@@ -174,9 +182,92 @@ const RESEARCH_PROJECT_PROPOSAL_STEPS = [
   "price_offer",
 ] as const;
 
+const ARTICLE_WRITING_STEPS = [
+  "source_document",
+  "extra_details",
+  "price_offer",
+] as const;
+
 const SERVICE_STEPS: Record<string, readonly string[]> = {
   "thesis-proposal-writing": THESIS_PROPOSAL_STEPS,
   "research-project-proposal-writing": RESEARCH_PROJECT_PROPOSAL_STEPS,
+  "article-writing": ARTICLE_WRITING_STEPS,
+};
+
+const MAX_SOURCE_FILE_BYTES = 20 * 1024 * 1024;
+
+const validateSourceFile = (
+  bytes: Uint8Array,
+  declaredLengths: unknown[],
+): string | null => {
+  if (bytes.byteLength === 0 || bytes.byteLength > MAX_SOURCE_FILE_BYTES) {
+    return null;
+  }
+  for (const declared of declaredLengths) {
+    if (declared === undefined || declared === null) {
+      continue;
+    }
+    if (
+      typeof declared !== "number" ||
+      !Number.isSafeInteger(declared) ||
+      declared < 0 ||
+      declared > MAX_SOURCE_FILE_BYTES
+    ) {
+      return null;
+    }
+  }
+  const text = new TextDecoder("latin1").decode(bytes);
+  if (text.startsWith("%PDF-")) {
+    if (!text.includes("%%EOF") || text.includes("/Encrypt")) {
+      return null;
+    }
+    return "application/pdf";
+  }
+  if (
+    bytes.byteLength >= 4 &&
+    bytes[0] === 0x50 &&
+    bytes[1] === 0x4b &&
+    bytes[2] === 0x03 &&
+    bytes[3] === 0x04
+  ) {
+    return "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+  }
+  return null;
+};
+
+const downloadTelegramFile = async (
+  botToken: string,
+  fileId: string,
+): Promise<{ bytes: Uint8Array; declaredSize: unknown }> => {
+  const fileResponse = await fetch(
+    `https://api.telegram.org/bot${botToken}/getFile`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ file_id: fileId }),
+    },
+  );
+  if (!fileResponse.ok) {
+    throw new Error("telegram_file_unavailable");
+  }
+  const fileBody = (await fileResponse.json()) as {
+    ok?: boolean;
+    result?: { file_path?: unknown; file_size?: unknown };
+  };
+  const filePath = fileBody.result?.file_path;
+  if (!fileBody.ok || typeof filePath !== "string" || filePath.length === 0) {
+    throw new Error("telegram_file_unavailable");
+  }
+  const download = await fetch(
+    `https://api.telegram.org/file/bot${botToken}/${filePath}`,
+  );
+  if (!download.ok) {
+    throw new Error("telegram_file_unavailable");
+  }
+  return {
+    bytes: new Uint8Array(await download.arrayBuffer()),
+    declaredSize: fileBody.result?.file_size,
+  };
 };
 
 const OPTIONAL_ANSWER_STEPS = new Set([
@@ -197,6 +288,9 @@ const validateAnswer = (
   }
   const trimmed = value.trim();
   if (trimmed.length === 0) {
+    return { valid: false, stored: null };
+  }
+  if (step === "source_document") {
     return { valid: false, stored: null };
   }
   if (step === "degree") {
@@ -328,6 +422,15 @@ const SCHEMA = `
     status text not null default 'pending',
     created_at timestamptz not null default now()
   );
+  create table if not exists staged_files (
+    id text primary key,
+    draft_id text not null,
+    customer_id text not null,
+    content_type text not null,
+    byte_length integer not null,
+    bytes bytea not null,
+    created_at timestamptz not null default now()
+  );
 `;
 
 const conflictResult: MutationResult = {
@@ -342,6 +445,7 @@ export function createPrivateDrfHandler({
   ingressLimit,
   now = () => new Date(),
   enqueueWork,
+  botToken,
 }: PrivateDrfHandlerOptions) {
   let schemaReady: Promise<unknown> | undefined;
   const windows = new Map<number, { start: number; count: number }>();
@@ -979,6 +1083,11 @@ export function createPrivateDrfHandler({
         const version = body.version;
         const field = body.field;
         const skip = body.skip === true;
+        const fileId =
+          typeof body.file?.file_id === "string" && body.file.file_id.length > 0
+            ? body.file.file_id
+            : null;
+        const isFileAnswer = !skip && fileId !== null;
         if (
           typeof actorId !== "number" ||
           !Number.isSafeInteger(actorId) ||
@@ -992,7 +1101,7 @@ export function createPrivateDrfHandler({
           !Number.isSafeInteger(version) ||
           typeof field !== "string" ||
           field.length === 0 ||
-          (!skip && typeof body.value !== "string")
+          (!skip && typeof body.value !== "string" && !isFileAnswer)
         ) {
           return Response.json({ outcome: "invalid_request" }, { status: 422 });
         }
@@ -1001,7 +1110,7 @@ export function createPrivateDrfHandler({
         if (!idempotencyKey || idempotencyKey !== expectedIdempotencyKey) {
           return Response.json({ outcome: "invalid_idempotency_key" }, { status: 422 });
         }
-        const value = skip ? null : (body.value as string);
+        const value = skip ? null : ((body.value as string | undefined) ?? null);
         const requestHash = createHash("sha256")
           .update(
             JSON.stringify([
@@ -1015,6 +1124,15 @@ export function createPrivateDrfHandler({
               field,
               skip,
               value,
+              isFileAnswer
+                ? [
+                    fileId,
+                    body.file?.file_unique_id ?? null,
+                    body.file?.file_name ?? null,
+                    body.file?.mime_type ?? null,
+                    body.file?.file_size ?? null,
+                  ]
+                : null,
             ]),
           )
           .digest("hex");
@@ -1026,6 +1144,61 @@ export function createPrivateDrfHandler({
         try {
           await ensureSchema();
           await ensurePriceCatalog(database);
+          let staged: {
+            id: string;
+            bytes: Uint8Array;
+            contentType: string;
+            byteLength: number;
+          } | null = null;
+          if (isFileAnswer) {
+            const association = await database.query<{ customer_id: string }>(
+              "select customer_id from customer_associations where telegram_id = $1 and active = true",
+              [actorId as number],
+            );
+            if (association.rows.length === 0) {
+              return Response.json({ outcome: "forbidden" }, { status: 403 });
+            }
+            const customerId = association.rows[0].customer_id;
+            const draft = await database.query<OrderDraftRow>(
+              "select id, customer_id, service, version, step, started_at, expires_at, answers, offer, quote from order_drafts where id = $1",
+              [draftId as string],
+            );
+            const row = draft.rows[0];
+            if (!row || row.customer_id !== customerId) {
+              return Response.json({ outcome: "not_found" }, { status: 404 });
+            }
+            if (now().getTime() >= new Date(row.expires_at).getTime()) {
+              return Response.json({ outcome: "draft_expired" }, { status: 409 });
+            }
+            if (Number(row.version) !== version) {
+              return Response.json({ outcome: "stale_version" }, { status: 409 });
+            }
+            if (row.step !== field || field !== "source_document") {
+              return Response.json({ outcome: "invalid_answer" }, { status: 422 });
+            }
+            if (!botToken) {
+              return Response.json({ outcome: "dependency_unavailable" }, { status: 503 });
+            }
+            let downloaded: { bytes: Uint8Array; declaredSize: unknown };
+            try {
+              downloaded = await downloadTelegramFile(botToken, fileId as string);
+            } catch {
+              return Response.json({ outcome: "dependency_unavailable" }, { status: 503 });
+            }
+            const contentType = validateSourceFile(downloaded.bytes, [
+              body.file?.file_size,
+              downloaded.declaredSize,
+            ]);
+            if (!contentType) {
+              return Response.json({ outcome: "invalid_answer" }, { status: 422 });
+            }
+            staged = {
+              id: randomUUID(),
+              bytes: downloaded.bytes,
+              contentType,
+              byteLength: downloaded.bytes.byteLength,
+            };
+          }
           const result = await database.transaction(
             async (tx): Promise<AnswerResult> => {
               const reserved = await tx.query(
@@ -1087,10 +1260,35 @@ export function createPrivateDrfHandler({
                 await release();
                 return { status: 422, outcome: "invalid_answer" };
               }
-              const check = validateAnswer(field, value ?? "", skip);
-              if (!check.valid) {
-                await release();
-                return { status: 422, outcome: "invalid_answer" };
+              let storedAnswer: unknown;
+              if (staged) {
+                if (field !== "source_document") {
+                  await release();
+                  return { status: 422, outcome: "invalid_answer" };
+                }
+                await tx.query(
+                  "insert into staged_files (id, draft_id, customer_id, content_type, byte_length, bytes) values ($1, $2, $3, $4, $5, $6)",
+                  [
+                    staged.id,
+                    draftId,
+                    customerId,
+                    staged.contentType,
+                    staged.byteLength,
+                    staged.bytes,
+                  ],
+                );
+                storedAnswer = {
+                  staged_id: staged.id,
+                  content_type: staged.contentType,
+                  byte_length: staged.byteLength,
+                };
+              } else {
+                const check = validateAnswer(field, value ?? "", skip);
+                if (!check.valid) {
+                  await release();
+                  return { status: 422, outcome: "invalid_answer" };
+                }
+                storedAnswer = check.stored;
               }
               const steps = SERVICE_STEPS[row.service] ?? THESIS_PROPOSAL_STEPS;
               const stepIndex = steps.indexOf(field);
@@ -1099,7 +1297,7 @@ export function createPrivateDrfHandler({
                 typeof row.answers === "string"
                   ? (JSON.parse(row.answers) as Record<string, unknown>)
                   : (row.answers ?? {});
-              const answers = { ...currentAnswers, [field]: check.stored };
+              const answers = { ...currentAnswers, [field]: storedAnswer };
               const newVersion = Number(row.version) + 1;
               let offerJson: string | null = null;
               if (nextStep === "price_offer") {
@@ -1334,9 +1532,11 @@ export function createPrivateDrfHandler({
           }
           await tx.query("delete from order_drafts where customer_id = $1", [customerId]);
           const expiresAt = new Date(startedAt.getTime() + 60 * 60 * 1000);
+          const initialStep =
+            body.service === "article-writing" ? "source_document" : "university";
           const draft = await tx.query<OrderDraftRow>(
-            "insert into order_drafts (id, customer_id, service, version, step, started_at, expires_at) values ($1, $2, $3, 1, 'university', $4, $5) returning id, customer_id, service, version, step, started_at, expires_at, answers, offer, quote",
-            [randomUUID(), customerId, body.service, startedAt, expiresAt],
+            "insert into order_drafts (id, customer_id, service, version, step, started_at, expires_at) values ($1, $2, $3, 1, $4, $5, $6) returning id, customer_id, service, version, step, started_at, expires_at, answers, offer, quote",
+            [randomUUID(), customerId, body.service, initialStep, startedAt, expiresAt],
           );
           const view = draftView(draft.rows[0]);
           await tx.query(
