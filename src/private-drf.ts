@@ -33,6 +33,7 @@ type StoredIdempotencyRow = {
   status: number | null;
   outcome: string | null;
   customer_id: string | null;
+  approval_token: string | null;
 };
 
 type Tx = {
@@ -83,12 +84,14 @@ const SCHEMA = `
     status integer,
     outcome text,
     customer_id text,
+    approval_token text,
     created_at timestamptz not null default now()
   );
   alter table idempotency_keys add column if not exists request_hash text;
   alter table idempotency_keys add column if not exists status integer;
   alter table idempotency_keys add column if not exists outcome text;
   alter table idempotency_keys add column if not exists customer_id text;
+  alter table idempotency_keys add column if not exists approval_token text;
   create table if not exists pending_transfers (
     approval_token text primary key,
     customer_id text not null references customers(id),
@@ -123,6 +126,7 @@ export function createPrivateDrfHandler({
     status: stored.status ?? 409,
     outcome: stored.outcome ?? "conflict",
     customerId: stored.customer_id,
+    approvalToken: stored.approval_token ?? undefined,
   });
 
   const performMutation = async (
@@ -300,7 +304,7 @@ export function createPrivateDrfHandler({
           );
           if (reserved.rows.length === 0) {
             const existing = await tx.query<StoredIdempotencyRow>(
-              "select request_hash, status, outcome, customer_id from idempotency_keys where idempotency_key = $1",
+              "select request_hash, status, outcome, customer_id, approval_token from idempotency_keys where idempotency_key = $1",
               [idempotencyKey],
             );
             const stored = existing.rows[0];
@@ -439,7 +443,7 @@ export function createPrivateDrfHandler({
         );
         if (reserved.rows.length === 0) {
           const existing = await tx.query<StoredIdempotencyRow>(
-            "select request_hash, status, outcome, customer_id from idempotency_keys where idempotency_key = $1",
+            "select request_hash, status, outcome, customer_id, approval_token from idempotency_keys where idempotency_key = $1",
             [idempotencyKey],
           );
           const stored = existing.rows[0];
@@ -451,8 +455,14 @@ export function createPrivateDrfHandler({
 
         const mutation = await performMutation(tx, actorId, phone);
         await tx.query(
-          "update idempotency_keys set status = $2, outcome = $3, customer_id = $4 where idempotency_key = $1",
-          [idempotencyKey, mutation.status, mutation.outcome, mutation.customerId],
+          "update idempotency_keys set status = $2, outcome = $3, customer_id = $4, approval_token = $5 where idempotency_key = $1",
+          [
+            idempotencyKey,
+            mutation.status,
+            mutation.outcome,
+            mutation.customerId,
+            mutation.approvalToken ?? null,
+          ],
         );
         return mutation;
       });
