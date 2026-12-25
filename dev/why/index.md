@@ -31,6 +31,7 @@ name: index
 ## C
 
 - [Channel membership](channel-membership.md) — who counts as a verified member in the public-channel gate
+- [Customer identity](customer-identity.md) — ownership evidence, phone normalization, and opaque conflicts
 
 ## D
 
@@ -44,11 +45,15 @@ name: index
 
 ## I
 
+- [Idempotency](idempotency.md) — durable bot mutation keys, replay, and conflict semantics
+
 ## J
 
 ## K
 
 ## L
+
+- [Local PostgreSQL](local-postgresql.md) — PGlite as the real local PostgreSQL engine for TypeScript seams
 
 ## M
 
@@ -57,6 +62,8 @@ name: index
 ## O
 
 ## P
+
+- [Private ingress](private-ingress.md) — workload-credential isolation, per-actor limits, and fail-closed outcomes
 
 ## Q
 
