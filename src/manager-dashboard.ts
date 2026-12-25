@@ -4,10 +4,18 @@ type ManagerAccount = {
   name: string;
   password: string;
   totpSecret: string;
+  permissions?: string[];
+};
+
+type PriceEntry = {
+  service: string;
+  degree: string;
+  basePrice: number;
 };
 
 type ManagerDashboardOptions = {
   managers: ManagerAccount[];
+  prices?: PriceEntry[];
   now: () => Date;
 };
 
@@ -54,15 +62,22 @@ const safeEqual = (left: string, right: string): boolean => {
   return timingSafeEqual(leftDigest, rightDigest);
 };
 
-export const createManagerDashboard = ({ managers, now }: ManagerDashboardOptions) => {
-  const sessions = new Map<string, string>();
-
-  return async (request: Request): Promise<Response> => {
-    const url = new URL(request.url);
-    if (request.method !== "POST" || url.pathname !== "/managers/sign-in") {
-      return new Response(null, { status: 404 });
+const readSessionToken = (request: Request): string | null => {
+  const cookie = request.headers.get("cookie") ?? "";
+  for (const part of cookie.split(";")) {
+    const [key, ...rest] = part.trim().split("=");
+    if (key === "manager_session") {
+      return rest.join("=") || null;
     }
+  }
+  return null;
+};
 
+export const createManagerDashboard = ({ managers, prices = [], now }: ManagerDashboardOptions) => {
+  const sessions = new Map<string, string>();
+  const priceEntries = prices.map((entry) => ({ ...entry }));
+
+  const signIn = async (request: Request): Promise<Response> => {
     let name = "";
     let password = "";
     let totp = "";
@@ -91,5 +106,64 @@ export const createManagerDashboard = ({ managers, now }: ManagerDashboardOption
         "set-cookie": `manager_session=${token}; Path=/; HttpOnly; Secure; SameSite=Lax`,
       },
     });
+  };
+
+  const handlePrices = async (request: Request): Promise<Response> => {
+    const token = readSessionToken(request);
+    const sessionName = token ? sessions.get(token) : undefined;
+    const manager = sessionName ? managers.find((candidate) => candidate.name === sessionName) : undefined;
+    if (!manager) {
+      return new Response(null, { status: 401 });
+    }
+
+    if (request.method === "GET") {
+      return Response.json(priceEntries);
+    }
+
+    if (request.method !== "POST") {
+      return new Response(null, { status: 404 });
+    }
+
+    if (!manager.permissions?.includes("prices")) {
+      return new Response(null, { status: 403 });
+    }
+
+    let service = "";
+    let degree = "";
+    let basePrice = Number.NaN;
+    try {
+      const form = await request.formData();
+      service = String(form.get("service") ?? "");
+      degree = String(form.get("degree") ?? "");
+      basePrice = Number(form.get("basePrice"));
+    } catch {
+      return new Response(null, { status: 400 });
+    }
+
+    const entry = priceEntries.find((candidate) => candidate.service === service && candidate.degree === degree);
+    if (!entry) {
+      return new Response(null, { status: 404 });
+    }
+
+    if (!Number.isFinite(basePrice)) {
+      return new Response(null, { status: 400 });
+    }
+
+    entry.basePrice = basePrice;
+    return new Response(null, { status: 204 });
+  };
+
+  return async (request: Request): Promise<Response> => {
+    const url = new URL(request.url);
+
+    if (request.method === "POST" && url.pathname === "/managers/sign-in") {
+      return signIn(request);
+    }
+
+    if (url.pathname === "/managers/prices") {
+      return handlePrices(request);
+    }
+
+    return new Response(null, { status: 404 });
   };
 };
