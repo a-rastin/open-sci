@@ -22,6 +22,10 @@ type VerifyContactBody = {
   forward_origin?: unknown;
   username?: unknown;
   intake?: unknown;
+  customer_id?: unknown;
+  kind?: unknown;
+  charge_id?: unknown;
+  archive_ref?: unknown;
 };
 
 type MutationResult = {
@@ -251,6 +255,7 @@ export function createPrivateDrfHandler({
         url.pathname !== "/private/v1/customer-identity/approve-transfer" &&
         url.pathname !== "/private/v1/customer-identity/open-commerce-attempt" &&
         url.pathname !== "/private/v1/customer-identity/read-commerce-attempt" &&
+        url.pathname !== "/private/v1/customer-identity/resolve-destination" &&
         url.pathname !== "/private/v1/customer-identity/pre-checkout-eligibility")
     ) {
       return new Response(null, { status: 404 });
@@ -420,6 +425,47 @@ export function createPrivateDrfHandler({
           return Response.json({ outcome: "not_found" }, { status: 404 });
         }
         return Response.json({ outcome: "conflict" }, { status: 409 });
+      } catch {
+        return Response.json({ outcome: "dependency_unavailable" }, { status: 503 });
+      }
+    }
+
+    if (url.pathname === "/private/v1/customer-identity/resolve-destination") {
+      let body: VerifyContactBody;
+      try {
+        body = (await request.json()) as VerifyContactBody;
+      } catch {
+        return Response.json({ outcome: "invalid_request" }, { status: 422 });
+      }
+      const customerId = body.customer_id;
+      const kind = body.kind;
+      const reference = kind === "receipt" ? body.charge_id : kind === "deliverable" ? body.archive_ref : null;
+      if (
+        body.action !== "resolve-destination" ||
+        typeof customerId !== "string" ||
+        customerId.length === 0 ||
+        (kind !== "receipt" && kind !== "deliverable") ||
+        typeof reference !== "string" ||
+        reference.length === 0
+      ) {
+        return Response.json({ outcome: "invalid_request" }, { status: 422 });
+      }
+      try {
+        await ensureSchema();
+        const association = await database.query<{ telegram_id: number | string }>(
+          "select telegram_id from customer_associations where customer_id = $1 and active = true limit 1",
+          [customerId],
+        );
+        if (association.rows.length === 0) {
+          return Response.json({ outcome: "destination_unavailable" }, { status: 200 });
+        }
+        return Response.json(
+          {
+            outcome: "destination_resolved",
+            destination_chat_id: Number(association.rows[0].telegram_id),
+          },
+          { status: 200 },
+        );
       } catch {
         return Response.json({ outcome: "dependency_unavailable" }, { status: 503 });
       }
