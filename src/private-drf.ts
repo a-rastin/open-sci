@@ -1,7 +1,7 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import type { PGlite } from "@electric-sql/pglite";
 
-import { readCatalog } from "./price-catalog";
+import { SERVICE_LABELS, readCatalog } from "./price-catalog";
 
 type PrivateDrfHandlerOptions = {
   workloadCredential: string;
@@ -28,6 +28,7 @@ type VerifyContactBody = {
   kind?: unknown;
   charge_id?: unknown;
   archive_ref?: unknown;
+  service?: unknown;
 };
 
 type MutationResult = {
@@ -44,7 +45,28 @@ type StoredIdempotencyRow = {
   customer_id: string | null;
   approval_token: string | null;
   attempt_id: string | null;
+  draft_id: string | null;
 };
+
+type OrderDraftRow = {
+  id: string;
+  customer_id: string;
+  service: string;
+  version: number | string;
+  step: string;
+  started_at: Date | string;
+  expires_at: Date | string;
+};
+
+const draftView = (row: OrderDraftRow) => ({
+  id: row.id,
+  customer_id: row.customer_id,
+  service: row.service,
+  version: Number(row.version),
+  step: row.step,
+  started_at: new Date(row.started_at).toISOString(),
+  expires_at: new Date(row.expires_at).toISOString(),
+});
 
 type CommerceAttemptRow = {
   id: string;
@@ -119,6 +141,17 @@ const SCHEMA = `
   alter table idempotency_keys add column if not exists customer_id text;
   alter table idempotency_keys add column if not exists approval_token text;
   alter table idempotency_keys add column if not exists attempt_id text;
+  alter table idempotency_keys add column if not exists draft_id text;
+  create table if not exists order_drafts (
+    id text primary key,
+    customer_id text not null references customers(id),
+    service text not null,
+    version integer not null default 1,
+    step text not null,
+    started_at timestamptz not null,
+    expires_at timestamptz not null,
+    created_at timestamptz not null default now()
+  );
   create table if not exists commerce_attempts (
     id text primary key,
     customer_id text not null references customers(id),
@@ -253,6 +286,7 @@ export function createPrivateDrfHandler({
     if (
       request.method !== "POST" ||
       (url.pathname !== "/private/v1/catalog/prices" &&
+        url.pathname !== "/private/v1/intake" &&
         url.pathname !== "/private/v1/customer-identity/verify-contact" &&
         url.pathname !== "/private/v1/customer-identity/authorize" &&
         url.pathname !== "/private/v1/customer-identity/approve-transfer" &&
@@ -444,6 +478,117 @@ export function createPrivateDrfHandler({
         }
         if (result.status === 404) {
           return Response.json({ outcome: "not_found" }, { status: 404 });
+        }
+        return Response.json({ outcome: "conflict" }, { status: 409 });
+      } catch {
+        return Response.json({ outcome: "dependency_unavailable" }, { status: 503 });
+      }
+    }
+
+    if (url.pathname === "/private/v1/intake") {
+      let body: VerifyContactBody;
+      try {
+        body = (await request.json()) as VerifyContactBody;
+      } catch {
+        return Response.json({ outcome: "invalid_request" }, { status: 422 });
+      }
+      const actorId = body.actor?.telegram_id;
+      if (
+        body.action !== "start-intake" ||
+        typeof actorId !== "number" ||
+        !Number.isSafeInteger(actorId) ||
+        body.chat?.type !== "private" ||
+        body.chat?.id !== actorId ||
+        typeof body.update_id !== "number" ||
+        !Number.isSafeInteger(body.update_id) ||
+        typeof body.service !== "string" ||
+        !(body.service in SERVICE_LABELS)
+      ) {
+        return Response.json({ outcome: "invalid_request" }, { status: 422 });
+      }
+      const idempotencyKey = request.headers.get("idempotency-key");
+      const expectedIdempotencyKey = `${body.update_id}:start-intake`;
+      if (!idempotencyKey || idempotencyKey !== expectedIdempotencyKey) {
+        return Response.json({ outcome: "invalid_idempotency_key" }, { status: 422 });
+      }
+      const requestHash = createHash("sha256")
+        .update(
+          JSON.stringify([
+            body.update_id,
+            body.action,
+            actorId,
+            body.chat?.id ?? null,
+            body.chat?.type,
+            body.service,
+          ]),
+        )
+        .digest("hex");
+      type IntakeResult = {
+        status: number;
+        outcome: string;
+        draft?: ReturnType<typeof draftView>;
+      };
+      try {
+        await ensureSchema();
+        const result = await database.transaction(async (tx): Promise<IntakeResult> => {
+          const reserved = await tx.query(
+            "insert into idempotency_keys (idempotency_key, request_hash) values ($1, $2) on conflict (idempotency_key) do nothing returning idempotency_key",
+            [idempotencyKey, requestHash],
+          );
+          if (reserved.rows.length === 0) {
+            const existing = await tx.query<StoredIdempotencyRow>(
+              "select request_hash, status, outcome, customer_id, approval_token, attempt_id, draft_id from idempotency_keys where idempotency_key = $1",
+              [idempotencyKey],
+            );
+            const stored = existing.rows[0];
+            if (!stored || !sameRequest(stored, requestHash)) {
+              return { status: 409, outcome: "conflict" };
+            }
+            const draft = stored.draft_id
+              ? await tx.query<OrderDraftRow>(
+                  "select id, customer_id, service, version, step, started_at, expires_at from order_drafts where id = $1",
+                  [stored.draft_id],
+                )
+              : { rows: [] as OrderDraftRow[] };
+            return {
+              status: stored.status ?? 409,
+              outcome: stored.outcome ?? "conflict",
+              draft: draft.rows[0] ? draftView(draft.rows[0]) : undefined,
+            };
+          }
+          const association = await tx.query<{ customer_id: string }>(
+            "select customer_id from customer_associations where telegram_id = $1 and active = true",
+            [actorId],
+          );
+          if (association.rows.length === 0) {
+            await tx.query("delete from idempotency_keys where idempotency_key = $1", [
+              idempotencyKey,
+            ]);
+            return { status: 403, outcome: "forbidden" };
+          }
+          const customerId = association.rows[0].customer_id;
+          await tx.query("delete from order_drafts where customer_id = $1", [customerId]);
+          const startedAt = now();
+          const expiresAt = new Date(startedAt.getTime() + 60 * 60 * 1000);
+          const draft = await tx.query<OrderDraftRow>(
+            "insert into order_drafts (id, customer_id, service, version, step, started_at, expires_at) values ($1, $2, $3, 1, 'university', $4, $5) returning id, customer_id, service, version, step, started_at, expires_at",
+            [randomUUID(), customerId, body.service, startedAt, expiresAt],
+          );
+          const view = draftView(draft.rows[0]);
+          await tx.query(
+            "update idempotency_keys set status = $2, outcome = $3, customer_id = $4, draft_id = $5 where idempotency_key = $1",
+            [idempotencyKey, 200, "draft_started", customerId, view.id],
+          );
+          return { status: 200, outcome: "draft_started", draft: view };
+        });
+        if (result.outcome === "draft_started") {
+          return Response.json(
+            { outcome: "draft_started", draft: result.draft },
+            { status: 200 },
+          );
+        }
+        if (result.status === 403) {
+          return Response.json({ outcome: "forbidden" }, { status: 403 });
         }
         return Response.json({ outcome: "conflict" }, { status: 409 });
       } catch {

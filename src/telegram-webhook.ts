@@ -293,7 +293,7 @@ export function createTelegramWebhookHandler({
         await callTelegram(botToken, "sendMessage", { chat_id: chatId, text });
         return;
       }
-      if (destination === "shop") {
+      if (destination === "menu") {
         await callTelegram(botToken, "sendMessage", {
           chat_id: chatId,
           text: "منوی فروشگاه",
@@ -312,6 +312,18 @@ export function createTelegramWebhookHandler({
                 { text: "💬 پشتیبانی", callback_data: "support" },
               ],
             ],
+          },
+        });
+        return;
+      }
+      if (destination === "shop") {
+        await callTelegram(botToken, "sendMessage", {
+          chat_id: chatId,
+          text: "خدمات پژوهشی مورد نظر خود را انتخاب کنید:",
+          reply_markup: {
+            inline_keyboard: Object.entries(SERVICE_LABELS).map(([code, label]) => [
+              { text: label, callback_data: `service:${code}` },
+            ]),
           },
         });
         return;
@@ -429,7 +441,7 @@ export function createTelegramWebhookHandler({
         const isMember = await isMemberOfPublicChannel(message.from.id);
         if (isMember) {
           const destinations: Record<string, string> = {
-            "/start": "shop",
+            "/start": "menu",
             "/purchase": "shop",
             "/subscriptions": "orders",
             "/wallet": "wallet",
@@ -458,6 +470,59 @@ export function createTelegramWebhookHandler({
       callbackQuery.from &&
       callbackQuery.message.chat
     ) {
+      const chatId = callbackQuery.message.chat.id;
+      const actorId = callbackQuery.from.id;
+      const serviceCode = callbackQuery.data?.startsWith("service:")
+        ? callbackQuery.data.slice("service:".length)
+        : null;
+      if (serviceCode) {
+        if (await isMemberOfPublicChannel(actorId)) {
+          if (
+            serviceCode === "thesis-proposal-writing" &&
+            privateDrfBaseUrl &&
+            workloadCredential &&
+            typeof update.update_id === "number"
+          ) {
+            if (await hasActiveCustomerAssociation(actorId)) {
+              try {
+                const response = await fetch(`${privateDrfBaseUrl}/private/v1/intake`, {
+                  method: "POST",
+                  headers: {
+                    "Content-Type": "application/json",
+                    Authorization: `Bearer ${workloadCredential}`,
+                    "Idempotency-Key": `${update.update_id}:start-intake`,
+                  },
+                  body: JSON.stringify({
+                    update_id: update.update_id,
+                    action: "start-intake",
+                    actor: { telegram_id: actorId },
+                    chat: { id: chatId, type: "private" },
+                    service: serviceCode,
+                  }),
+                });
+                const body = (await response.json().catch(() => null)) as {
+                  outcome?: string;
+                } | null;
+                if (response.ok && body?.outcome === "draft_started") {
+                  await callTelegram(botToken, "sendMessage", {
+                    chat_id: chatId,
+                    text: "نام دانشگاه محل تحصیل خود را وارد کنید",
+                  });
+                } else if (response.status === 403) {
+                  await sendVerificationInstructions(chatId);
+                }
+              } catch {
+                // Keep the webhook acknowledgement.
+              }
+            } else {
+              await sendVerificationInstructions(chatId);
+            }
+          }
+        } else {
+          await sendJoinInstructions(chatId);
+        }
+        return new Response(null, { status: 200 });
+      }
       const destinations: Record<string, string> = {
         shop: "shop",
         orders: "orders",
