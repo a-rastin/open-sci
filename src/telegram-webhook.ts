@@ -93,7 +93,7 @@ export function createTelegramWebhookHandler({
             | { status?: string; is_member?: boolean }
             | undefined;
           isMember =
-            membership.ok &&
+            membership.ok === true &&
             (["member", "administrator", "creator"].includes(result?.status ?? "") ||
               (result?.status === "restricted" && result.is_member === true));
         } catch {
