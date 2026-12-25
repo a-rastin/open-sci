@@ -69,7 +69,7 @@ export function createTelegramWebhookHandler({
 
     if (
       message?.chat?.type === "private" &&
-      message.text === "/start" &&
+      message.text?.split(/\s+/)[0] === "/start" &&
       message.from &&
       message.chat
     ) {
