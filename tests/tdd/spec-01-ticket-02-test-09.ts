@@ -240,8 +240,8 @@ test("private DRF ingress is isolated to the workload credential, derives Custom
       claimInput,
       authedHeaders(claimInput),
     );
-    expect(claimResponse.status).toBe(409);
-    expect(claimResponse.body.outcome).toBe("conflict");
+    expect(claimResponse.status).toBe(202);
+    expect(claimResponse.body.outcome).toBe("transfer_pending");
     expect(claimResponse.body.customer).toBeUndefined();
     expect(claimResponse.text).not.toContain(firstCustomerId);
     expect(claimResponse.text).not.toContain(firstPhone);

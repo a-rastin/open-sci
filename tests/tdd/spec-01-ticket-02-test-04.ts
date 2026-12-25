@@ -65,9 +65,9 @@ test("concurrent contact verification enforces one Customer per phone and one ac
       verifyContact(5002, 9102, "0098 912 124 0401"),
     ]);
 
-    expect(phoneRace.map(({ status }) => status).sort()).toEqual([200, 409]);
+    expect(phoneRace.map(({ status }) => status).sort()).toEqual([200, 202]);
     const phoneWinner = phoneRace.find(({ status }) => status === 200);
-    const phoneLoser = phoneRace.find(({ status }) => status === 409);
+    const phoneLoser = phoneRace.find(({ status }) => status === 202);
     expect(phoneWinner).toBeDefined();
     expect(phoneLoser).toBeDefined();
 
@@ -76,13 +76,13 @@ test("concurrent contact verification enforces one Customer per phone and one ac
     const sharedPhoneCustomerId = String(phoneWinner?.body.customer?.id ?? "");
     expect(sharedPhoneCustomerId.length).toBeGreaterThan(0);
 
-    expect(phoneLoser?.body.outcome).toBe("conflict");
+    expect(phoneLoser?.body.outcome).toBe("transfer_pending");
     expect(phoneLoser?.body.customer).toBeUndefined();
 
     for (const response of phoneRace) {
       expect(response.text).not.toContain(sharedPhoneDigits);
       expect(response.text).not.toContain(WORKLOAD_CREDENTIAL);
-      if (response.status === 409) {
+      if (response.status === 202) {
         expect(response.text).not.toContain(sharedPhoneCustomerId);
       }
     }
@@ -104,8 +104,8 @@ test("concurrent contact verification enforces one Customer per phone and one ac
       phoneLoserActorId,
       "+989121240401",
     );
-    expect(loserFollowUp.status).toBe(409);
-    expect(loserFollowUp.body.outcome).toBe("conflict");
+    expect(loserFollowUp.status).toBe(202);
+    expect(loserFollowUp.body.outcome).toBe("transfer_pending");
     expect(loserFollowUp.body.customer).toBeUndefined();
     expect(loserFollowUp.text).not.toContain(sharedPhoneCustomerId);
 
@@ -144,12 +144,12 @@ test("concurrent contact verification enforces one Customer per phone and one ac
       verifyContact(5017, 9203, "+989121240403"),
     ]);
     expect(phoneClaimResults.map(({ status }) => status).sort()).toEqual([
-      200, 409,
+      200, 202,
     ]);
     const claimedOnExistingCustomer = phoneClaimResults.find(
-      ({ status }) => status === 409,
+      ({ status }) => status === 202,
     );
-    expect(claimedOnExistingCustomer?.body.outcome).toBe("conflict");
+    expect(claimedOnExistingCustomer?.body.outcome).toBe("transfer_pending");
     expect(claimedOnExistingCustomer?.body.customer).toBeUndefined();
     expect(claimedOnExistingCustomer?.text).not.toContain(actorCustomerId);
     const newlyClaimed = phoneClaimResults.find(({ status }) => status === 200);

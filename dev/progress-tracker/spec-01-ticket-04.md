@@ -4,7 +4,7 @@ name: progress-tracker-s-01-t-04
 
 # Progress Tracker - Spec - 01 - Ticket - 04
 
-**Status:** implementation complete; ticket-04 automated checks pass, five ticket-02 conflict tests fail against the new transfer semantics, live deployment checks pending.
+**Status:** implementation complete; ticket-04 automated checks pass, live deployment checks pending.
 
 ## Implemented
 - `createPrivateDrfHandler` in `src/private-drf.ts` opens a pending transfer with a 15-minute opaque approval token when an unlinked account verifies a phone already owned by a Customer, without disclosing incumbent existence or Customer data and while the incumbent keeps active access. Replaying the same verify-contact idempotency key returns the same token without opening another transfer.
@@ -19,7 +19,8 @@ name: progress-tracker-s-01-t-04
 
 ## Verification
 - `npx vitest run tests/tdd/spec-01-ticket-04-test-*.ts`: 9 files, 9 tests passed.
-- `npm test`: 47 files, 42 passed and 5 failed at check time; failures are ticket-02 tests (`spec-01-ticket-02-test-03`, `-04`, `-05`, `-06`, `-09`) that still expect 409 `conflict` when a competing account verifies an owned phone, whereas ticket-04 now returns 202 `transfer_pending`.
+- Updated the five superseded ticket-02 tests (`spec-01-ticket-02-test-03`, `-04`, `-05`, `-06`, `-09`) from the pre-ticket-04 409 `conflict` expectation to the ticket-04 202 `transfer_pending` contract (no Customer data or association, incumbent unchanged), preserving all other assertions.
+- `npm test`: 47 files, 47 tests passed.
 - `npx tsc --noEmit`: fails only on existing missing Node types (`node:crypto`, `Buffer` in `src/manager-dashboard.ts`, `src/private-drf.ts`, `tests/tdd/spec-01-ticket-05-test-08.ts`) and `session` possibly-undefined errors in `src/manager-dashboard.ts`; no ticket-04 errors.
 
 ## Unverified deployment checks

@@ -72,7 +72,7 @@ test("normalizes phones to E.164, accepts an unambiguous Telegram +-less form, a
     const competingResponse = await verifyContact(
       ownContact(7102, "+98 912 123 0303"),
     );
-    expect(competingResponse.status).toBe(409);
+    expect(competingResponse.status).toBe(202);
 
     const competingText = await competingResponse.text();
     expect(competingText).not.toContain(NORMALIZED_PHONE_DIGITS);
@@ -82,18 +82,18 @@ test("normalizes phones to E.164, accepts an unambiguous Telegram +-less form, a
       outcome?: string;
       customer?: unknown;
     };
-    expect(competingBody.outcome).toBe("conflict");
+    expect(competingBody.outcome).toBe("transfer_pending");
     expect(competingBody.customer).toBeUndefined();
 
     const internationalPrefixResponse = await verifyContact(
       ownContact(7103, "0098 912 123 0303"),
     );
-    expect(internationalPrefixResponse.status).toBe(409);
+    expect(internationalPrefixResponse.status).toBe(202);
     const internationalPrefixBody = (await internationalPrefixResponse.json()) as {
       outcome?: string;
       customer?: unknown;
     };
-    expect(internationalPrefixBody.outcome).toBe("conflict");
+    expect(internationalPrefixBody.outcome).toBe("transfer_pending");
     expect(internationalPrefixBody.customer).toBeUndefined();
 
     const recognizedAgain = await verifyContact(

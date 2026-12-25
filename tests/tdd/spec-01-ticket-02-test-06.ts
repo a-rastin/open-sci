@@ -208,12 +208,12 @@ test("private-chat own contact verification calls the authenticated private DRF 
       chat: { id: 556, type: "private" },
       contact: { user_id: 556, phone_number: PHONE },
     });
-    expect(competingCall.status).toBe(409);
+    expect(competingCall.status).toBe(202);
     const competingBody = JSON.parse(competingCall.responseText) as {
       outcome?: string;
       customer?: unknown;
     };
-    expect(competingBody.outcome).toBe("conflict");
+    expect(competingBody.outcome).toBe("transfer_pending");
     expect(competingBody.customer).toBeUndefined();
 
     const competingMessages = telegramCalls.filter(

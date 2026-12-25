@@ -138,7 +138,7 @@ test("identical idempotent replay of a bot mutation returns the durable outcome 
     expect(otherCustomerId.length).toBeGreaterThan(0);
     expect(otherCustomerId).not.toBe(customerId);
 
-    // A durable conflict outcome replays stably across a fresh handler.
+    // A durable transfer-pending outcome replays stably across a fresh handler.
     const conflictPhone = "+989121250503";
     const conflictFirst = await verifyContact(
       createHandler(),
@@ -155,16 +155,16 @@ test("identical idempotent replay of a bot mutation returns the durable outcome 
       createHandler(),
       conflictRequest,
     );
-    expect(conflictOriginal.status).toBe(409);
-    expect(conflictOriginal.body.outcome).toBe("conflict");
+    expect(conflictOriginal.status).toBe(202);
+    expect(conflictOriginal.body.outcome).toBe("transfer_pending");
     expect(conflictOriginal.body.customer).toBeUndefined();
 
     const conflictReplay = await verifyContact(
       createHandler(),
       conflictRequest,
     );
-    expect(conflictReplay.status).toBe(409);
-    expect(conflictReplay.body.outcome).toBe("conflict");
+    expect(conflictReplay.status).toBe(202);
+    expect(conflictReplay.body.outcome).toBe("transfer_pending");
     expect(conflictReplay.body.customer).toBeUndefined();
     expect(conflictReplay.text).not.toContain(conflictPhoneOwnerId);
     expect(conflictReplay.text).not.toContain("989121250503");
