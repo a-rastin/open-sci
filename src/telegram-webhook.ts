@@ -86,11 +86,13 @@ export function createTelegramWebhookHandler({
           },
           controller.signal,
         );
+        const result = membership.result as
+          | { status?: string; is_member?: boolean }
+          | undefined;
         isMember =
           membership.ok &&
-          ["member", "administrator", "creator"].includes(
-            (membership.result as { status?: string } | undefined)?.status ?? "",
-          );
+          (["member", "administrator", "creator"].includes(result?.status ?? "") ||
+            (result?.status === "restricted" && result.is_member === true));
       } catch {
         isMember = false;
       } finally {
