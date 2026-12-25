@@ -1,7 +1,7 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import type { PGlite } from "@electric-sql/pglite";
 
-import { SERVICE_LABELS, readCatalog } from "./price-catalog";
+import { DEGREE_LABELS, SERVICE_LABELS, STUDY_TYPES, readCatalog } from "./price-catalog";
 
 type PrivateDrfHandlerOptions = {
   workloadCredential: string;
@@ -29,6 +29,11 @@ type VerifyContactBody = {
   charge_id?: unknown;
   archive_ref?: unknown;
   service?: unknown;
+  draft_id?: unknown;
+  version?: unknown;
+  field?: unknown;
+  value?: unknown;
+  skip?: unknown;
 };
 
 type MutationResult = {
@@ -56,6 +61,7 @@ type OrderDraftRow = {
   step: string;
   started_at: Date | string;
   expires_at: Date | string;
+  answers: Record<string, unknown> | string | null;
 };
 
 const draftView = (row: OrderDraftRow) => ({
@@ -66,7 +72,53 @@ const draftView = (row: OrderDraftRow) => ({
   step: row.step,
   started_at: new Date(row.started_at).toISOString(),
   expires_at: new Date(row.expires_at).toISOString(),
+  answers:
+    typeof row.answers === "string"
+      ? (JSON.parse(row.answers) as Record<string, unknown>)
+      : (row.answers ?? {}),
 });
+
+const THESIS_PROPOSAL_STEPS = [
+  "university",
+  "degree",
+  "major",
+  "title",
+  "study_type",
+  "student",
+  "supervisor",
+  "advisor",
+  "extra_details",
+  "price_offer",
+] as const;
+
+const OPTIONAL_ANSWER_STEPS = new Set(["advisor", "extra_details"]);
+
+const validateAnswer = (
+  step: string,
+  value: string,
+  skip: boolean,
+): { valid: boolean; stored: string | null } => {
+  if (skip) {
+    return OPTIONAL_ANSWER_STEPS.has(step)
+      ? { valid: true, stored: null }
+      : { valid: false, stored: null };
+  }
+  const trimmed = value.trim();
+  if (trimmed.length === 0) {
+    return { valid: false, stored: null };
+  }
+  if (step === "degree") {
+    return { valid: value in DEGREE_LABELS, stored: value };
+  }
+  if (step === "study_type") {
+    return { valid: (STUDY_TYPES as readonly string[]).includes(value), stored: value };
+  }
+  if (step === "extra_details") {
+    const words = trimmed.split(/\s+/).filter(Boolean).length;
+    return { valid: words <= 500, stored: value };
+  }
+  return { valid: true, stored: value };
+};
 
 type CommerceAttemptRow = {
   id: string;
@@ -150,8 +202,10 @@ const SCHEMA = `
     step text not null,
     started_at timestamptz not null,
     expires_at timestamptz not null,
+    answers jsonb not null default '{}'::jsonb,
     created_at timestamptz not null default now()
   );
+  alter table order_drafts add column if not exists answers jsonb not null default '{}'::jsonb;
   create table if not exists commerce_attempts (
     id text primary key,
     customer_id text not null references customers(id),
@@ -287,6 +341,7 @@ export function createPrivateDrfHandler({
       request.method !== "POST" ||
       (url.pathname !== "/private/v1/catalog/prices" &&
         url.pathname !== "/private/v1/intake" &&
+        url.pathname !== "/private/v1/intake/read" &&
         url.pathname !== "/private/v1/customer-identity/verify-contact" &&
         url.pathname !== "/private/v1/customer-identity/authorize" &&
         url.pathname !== "/private/v1/customer-identity/approve-transfer" &&
@@ -485,6 +540,41 @@ export function createPrivateDrfHandler({
       }
     }
 
+    if (url.pathname === "/private/v1/intake/read") {
+      let body: VerifyContactBody;
+      try {
+        body = (await request.json()) as VerifyContactBody;
+      } catch {
+        return Response.json({ outcome: "invalid_request" }, { status: 422 });
+      }
+      const actorId = body.actor?.telegram_id;
+      if (
+        body.action !== "read-intake" ||
+        typeof actorId !== "number" ||
+        !Number.isSafeInteger(actorId) ||
+        body.chat?.type !== "private" ||
+        body.chat?.id !== actorId
+      ) {
+        return Response.json({ outcome: "invalid_request" }, { status: 422 });
+      }
+      try {
+        await ensureSchema();
+        const draft = await database.query<OrderDraftRow>(
+          "select d.id, d.customer_id, d.service, d.version, d.step, d.started_at, d.expires_at, d.answers from order_drafts d join customer_associations ca on ca.customer_id = d.customer_id and ca.telegram_id = $1 and ca.active = true",
+          [actorId],
+        );
+        if (draft.rows.length === 0) {
+          return Response.json({ outcome: "not_found" }, { status: 404 });
+        }
+        return Response.json(
+          { outcome: "draft_read", draft: draftView(draft.rows[0]) },
+          { status: 200 },
+        );
+      } catch {
+        return Response.json({ outcome: "dependency_unavailable" }, { status: 503 });
+      }
+    }
+
     if (url.pathname === "/private/v1/intake") {
       let body: VerifyContactBody;
       try {
@@ -493,6 +583,163 @@ export function createPrivateDrfHandler({
         return Response.json({ outcome: "invalid_request" }, { status: 422 });
       }
       const actorId = body.actor?.telegram_id;
+
+      if (body.action === "answer-intake") {
+        const draftId = body.draft_id;
+        const version = body.version;
+        const field = body.field;
+        const skip = body.skip === true;
+        if (
+          typeof actorId !== "number" ||
+          !Number.isSafeInteger(actorId) ||
+          body.chat?.type !== "private" ||
+          body.chat?.id !== actorId ||
+          typeof body.update_id !== "number" ||
+          !Number.isSafeInteger(body.update_id) ||
+          typeof draftId !== "string" ||
+          draftId.length === 0 ||
+          typeof version !== "number" ||
+          !Number.isSafeInteger(version) ||
+          typeof field !== "string" ||
+          field.length === 0 ||
+          (!skip && typeof body.value !== "string")
+        ) {
+          return Response.json({ outcome: "invalid_request" }, { status: 422 });
+        }
+        const idempotencyKey = request.headers.get("idempotency-key");
+        const expectedIdempotencyKey = `${body.update_id}:answer-intake`;
+        if (!idempotencyKey || idempotencyKey !== expectedIdempotencyKey) {
+          return Response.json({ outcome: "invalid_idempotency_key" }, { status: 422 });
+        }
+        const value = skip ? null : (body.value as string);
+        const requestHash = createHash("sha256")
+          .update(
+            JSON.stringify([
+              body.update_id,
+              body.action,
+              actorId,
+              body.chat?.id ?? null,
+              body.chat?.type,
+              draftId,
+              version,
+              field,
+              skip,
+              value,
+            ]),
+          )
+          .digest("hex");
+        type AnswerResult = {
+          status: number;
+          outcome: string;
+          draft?: ReturnType<typeof draftView>;
+        };
+        try {
+          await ensureSchema();
+          const result = await database.transaction(
+            async (tx): Promise<AnswerResult> => {
+              const reserved = await tx.query(
+                "insert into idempotency_keys (idempotency_key, request_hash) values ($1, $2) on conflict (idempotency_key) do nothing returning idempotency_key",
+                [idempotencyKey, requestHash],
+              );
+              if (reserved.rows.length === 0) {
+                const existing = await tx.query<StoredIdempotencyRow>(
+                  "select request_hash, status, outcome, customer_id, approval_token, attempt_id, draft_id from idempotency_keys where idempotency_key = $1",
+                  [idempotencyKey],
+                );
+                const stored = existing.rows[0];
+                if (!stored || !sameRequest(stored, requestHash)) {
+                  return { status: 409, outcome: "conflict" };
+                }
+                const draft = stored.draft_id
+                  ? await tx.query<OrderDraftRow>(
+                      "select id, customer_id, service, version, step, started_at, expires_at, answers from order_drafts where id = $1",
+                      [stored.draft_id],
+                    )
+                  : { rows: [] as OrderDraftRow[] };
+                return {
+                  status: stored.status ?? 409,
+                  outcome: stored.outcome ?? "conflict",
+                  draft: draft.rows[0] ? draftView(draft.rows[0]) : undefined,
+                };
+              }
+              const release = () =>
+                tx.query("delete from idempotency_keys where idempotency_key = $1", [
+                  idempotencyKey,
+                ]);
+              const association = await tx.query<{ customer_id: string }>(
+                "select customer_id from customer_associations where telegram_id = $1 and active = true",
+                [actorId],
+              );
+              if (association.rows.length === 0) {
+                await release();
+                return { status: 403, outcome: "forbidden" };
+              }
+              const customerId = association.rows[0].customer_id;
+              const draft = await tx.query<OrderDraftRow>(
+                "select id, customer_id, service, version, step, started_at, expires_at, answers from order_drafts where id = $1",
+                [draftId],
+              );
+              const row = draft.rows[0];
+              if (!row || row.customer_id !== customerId) {
+                await release();
+                return { status: 404, outcome: "not_found" };
+              }
+              if (Number(row.version) !== version) {
+                await release();
+                return { status: 409, outcome: "stale_version" };
+              }
+              if (row.step !== field) {
+                await release();
+                return { status: 422, outcome: "invalid_answer" };
+              }
+              const check = validateAnswer(field, value ?? "", skip);
+              if (!check.valid) {
+                await release();
+                return { status: 422, outcome: "invalid_answer" };
+              }
+              const stepIndex = (THESIS_PROPOSAL_STEPS as readonly string[]).indexOf(field);
+              const nextStep = THESIS_PROPOSAL_STEPS[stepIndex + 1];
+              const currentAnswers =
+                typeof row.answers === "string"
+                  ? (JSON.parse(row.answers) as Record<string, unknown>)
+                  : (row.answers ?? {});
+              const answers = { ...currentAnswers, [field]: check.stored };
+              const updated = await tx.query<OrderDraftRow>(
+                "update order_drafts set answers = $1::jsonb, version = version + 1, step = $2 where id = $3 returning id, customer_id, service, version, step, started_at, expires_at, answers",
+                [JSON.stringify(answers), nextStep, draftId],
+              );
+              const view = draftView(updated.rows[0]);
+              await tx.query(
+                "update idempotency_keys set status = $2, outcome = $3, customer_id = $4, draft_id = $5 where idempotency_key = $1",
+                [idempotencyKey, 200, "answer_accepted", customerId, draftId],
+              );
+              return { status: 200, outcome: "answer_accepted", draft: view };
+            },
+          );
+          if (result.outcome === "answer_accepted") {
+            return Response.json(
+              { outcome: "answer_accepted", draft: result.draft },
+              { status: 200 },
+            );
+          }
+          if (result.status === 403) {
+            return Response.json({ outcome: "forbidden" }, { status: 403 });
+          }
+          if (result.status === 404) {
+            return Response.json({ outcome: "not_found" }, { status: 404 });
+          }
+          if (result.outcome === "stale_version") {
+            return Response.json({ outcome: "stale_version" }, { status: 409 });
+          }
+          if (result.outcome === "invalid_answer") {
+            return Response.json({ outcome: "invalid_answer" }, { status: 422 });
+          }
+          return Response.json({ outcome: "conflict" }, { status: 409 });
+        } catch {
+          return Response.json({ outcome: "dependency_unavailable" }, { status: 503 });
+        }
+      }
+
       if (
         body.action !== "start-intake" ||
         typeof actorId !== "number" ||
@@ -546,7 +793,7 @@ export function createPrivateDrfHandler({
             }
             const draft = stored.draft_id
               ? await tx.query<OrderDraftRow>(
-                  "select id, customer_id, service, version, step, started_at, expires_at from order_drafts where id = $1",
+                  "select id, customer_id, service, version, step, started_at, expires_at, answers from order_drafts where id = $1",
                   [stored.draft_id],
                 )
               : { rows: [] as OrderDraftRow[] };
@@ -571,7 +818,7 @@ export function createPrivateDrfHandler({
           const startedAt = now();
           const expiresAt = new Date(startedAt.getTime() + 60 * 60 * 1000);
           const draft = await tx.query<OrderDraftRow>(
-            "insert into order_drafts (id, customer_id, service, version, step, started_at, expires_at) values ($1, $2, $3, 1, 'university', $4, $5) returning id, customer_id, service, version, step, started_at, expires_at",
+            "insert into order_drafts (id, customer_id, service, version, step, started_at, expires_at) values ($1, $2, $3, 1, 'university', $4, $5) returning id, customer_id, service, version, step, started_at, expires_at, answers",
             [randomUUID(), customerId, body.service, startedAt, expiresAt],
           );
           const view = draftView(draft.rows[0]);

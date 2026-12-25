@@ -1,4 +1,4 @@
-import { DEGREE_LABELS, SERVICE_LABELS, type CatalogService } from "./price-catalog";
+import { DEGREE_LABELS, SERVICE_LABELS, STUDY_TYPES, type CatalogService } from "./price-catalog";
 
 export type TelegramWebhookOptions = {
   webhookSecret: string;
@@ -342,6 +342,132 @@ export function createTelegramWebhookHandler({
       }
     };
 
+    const intakePrompt = async (chatId: number, step: string) => {
+      const prompts: Record<
+        string,
+        { text: string; options?: readonly string[]; skipLabel?: string }
+      > = {
+        university: { text: "نام دانشگاه محل تحصیل خود را وارد کنید" },
+        degree: {
+          text: "مقطع تحصیلی خود را انتخاب کنید",
+          options: Object.keys(DEGREE_LABELS),
+        },
+        major: { text: "نام رشته تحصیلی خود را وارد کنید" },
+        title: { text: "عنوان پروپوزال خود را وارد کنید" },
+        study_type: {
+          text: "نوع مطالعه خود را انتخاب کنید",
+          options: STUDY_TYPES,
+        },
+        student: { text: "نام و نام خانوادگی دانشجو را وارد کنید" },
+        supervisor: { text: "نام استاد(ان) راهنما خود را وارد کنید" },
+        advisor: {
+          text: "نام استاد(ان) مشاور خود را وارد کنید",
+          skipLabel: "بدون مشاور",
+        },
+        extra_details: {
+          text: "توضیحات اضافه خود را وارد کنید",
+          skipLabel: "بدون توضیحات",
+        },
+        price_offer: { text: "پیشنهاد قیمت برای شما آماده است." },
+      };
+      const prompt = prompts[step];
+      if (!prompt) {
+        return;
+      }
+      const rows: Array<Array<{ text: string; callback_data: string }>> = [];
+      prompt.options?.forEach((label, index) => {
+        rows.push([{ text: label, callback_data: `intake:option:${index}` }]);
+      });
+      if (prompt.skipLabel) {
+        rows.push([{ text: prompt.skipLabel, callback_data: "intake:skip" }]);
+      }
+      await callTelegram(botToken, "sendMessage", {
+        chat_id: chatId,
+        text: prompt.text,
+        ...(rows.length > 0 ? { reply_markup: { inline_keyboard: rows } } : {}),
+      });
+    };
+
+    const readActiveDraft = async (chatId: number, actorId: number) => {
+      if (!privateDrfBaseUrl || !workloadCredential) {
+        return null;
+      }
+      try {
+        const response = await fetch(`${privateDrfBaseUrl}/private/v1/intake/read`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${workloadCredential}`,
+          },
+          body: JSON.stringify({
+            action: "read-intake",
+            actor: { telegram_id: actorId },
+            chat: { id: chatId, type: "private" },
+          }),
+        });
+        const body = (await response.json().catch(() => null)) as {
+          draft?: { id?: string; version?: number; step?: string };
+        } | null;
+        const draft = body?.draft;
+        if (!response.ok || !draft?.id || !draft.step || typeof draft.version !== "number") {
+          return null;
+        }
+        return { id: draft.id, step: draft.step, version: draft.version };
+      } catch {
+        return null;
+      }
+    };
+
+    const sendIntakeAnswer = async (options: {
+      updateId: number;
+      chatId: number;
+      actorId: number;
+      draft: { id: string; step: string; version: number };
+      value?: string;
+      skip?: boolean;
+    }) => {
+      if (!privateDrfBaseUrl || !workloadCredential) {
+        return;
+      }
+      try {
+        const response = await fetch(`${privateDrfBaseUrl}/private/v1/intake`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${workloadCredential}`,
+            "Idempotency-Key": `${options.updateId}:answer-intake`,
+          },
+          body: JSON.stringify({
+            update_id: options.updateId,
+            action: "answer-intake",
+            actor: { telegram_id: options.actorId },
+            chat: { id: options.chatId, type: "private" },
+            draft_id: options.draft.id,
+            version: options.draft.version,
+            field: options.draft.step,
+            ...(options.skip ? { skip: true } : { value: options.value }),
+          }),
+        });
+        const body = (await response.json().catch(() => null)) as {
+          outcome?: string;
+          draft?: { step?: string };
+        } | null;
+        if (response.ok && body?.outcome === "answer_accepted" && body.draft?.step) {
+          await intakePrompt(options.chatId, body.draft.step);
+        } else {
+          await callTelegram(botToken, "sendMessage", {
+            chat_id: options.chatId,
+            text: "پاسخ نامعتبر است. لطفاً دوباره تلاش کنید.",
+          });
+        }
+      } catch {
+        await callTelegram(botToken, "sendMessage", {
+          chat_id: options.chatId,
+          text: "پاسخ نامعتبر است. لطفاً دوباره تلاش کنید.",
+        });
+      }
+    };
+
     if (
       callbackQuery?.data === "support" &&
       callbackQuery.message?.chat?.type === "private" &&
@@ -466,6 +592,29 @@ export function createTelegramWebhookHandler({
     }
 
     if (
+      message?.chat?.type === "private" &&
+      message.chat &&
+      message.from &&
+      typeof message.text === "string" &&
+      !message.text.startsWith("/") &&
+      typeof update.update_id === "number" &&
+      privateDrfBaseUrl &&
+      workloadCredential
+    ) {
+      const draft = await readActiveDraft(message.chat.id, message.from.id);
+      if (draft) {
+        await sendIntakeAnswer({
+          updateId: update.update_id,
+          chatId: message.chat.id,
+          actorId: message.from.id,
+          draft,
+          value: message.text,
+        });
+      }
+      return new Response(null, { status: 200 });
+    }
+
+    if (
       callbackQuery?.message?.chat?.type === "private" &&
       callbackQuery.from &&
       callbackQuery.message.chat
@@ -520,6 +669,45 @@ export function createTelegramWebhookHandler({
           }
         } else {
           await sendJoinInstructions(chatId);
+        }
+        return new Response(null, { status: 200 });
+      }
+      if (callbackQuery.data?.startsWith("intake:")) {
+        if (
+          privateDrfBaseUrl &&
+          workloadCredential &&
+          typeof update.update_id === "number"
+        ) {
+          const draft = await readActiveDraft(chatId, actorId);
+          if (draft) {
+            if (callbackQuery.data === "intake:skip") {
+              await sendIntakeAnswer({
+                updateId: update.update_id,
+                chatId,
+                actorId,
+                draft,
+                skip: true,
+              });
+            } else if (callbackQuery.data.startsWith("intake:option:")) {
+              const index = Number(callbackQuery.data.slice("intake:option:".length));
+              const options =
+                draft.step === "degree"
+                  ? Object.keys(DEGREE_LABELS)
+                  : draft.step === "study_type"
+                    ? [...STUDY_TYPES]
+                    : [];
+              const value = options[index];
+              if (typeof value === "string") {
+                await sendIntakeAnswer({
+                  updateId: update.update_id,
+                  chatId,
+                  actorId,
+                  draft,
+                  value,
+                });
+              }
+            }
+          }
         }
         return new Response(null, { status: 200 });
       }

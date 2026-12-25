@@ -27,6 +27,19 @@ export const DEGREE_LABELS: Record<string, string> = {
   "کارشناسی ارشد": "کارشناسی ارشد",
 };
 
+export const STUDY_TYPES = [
+  "مشاهده‌ای",
+  "گزارش مورد (Case Report)",
+  "مجموعه موارد (Case Series)",
+  "مقطعی (Cross-sectional)",
+  "مورد-شاهدی (Case-control)",
+  "هم‌گروهی (Cohort)",
+  "آزمایشگاهی و پیش‌بالینی",
+  "مداخله‌ای",
+  "مروری",
+  "نوع مطالعه را نمی‌دانم",
+] as const;
+
 type Seed = {
   service: string;
   standardDays: number;
