@@ -265,9 +265,37 @@ const downloadTelegramFile = async (
     throw new Error("telegram_file_unavailable");
   }
   return {
-    bytes: new Uint8Array(await download.arrayBuffer()),
+    bytes: await readResponseBounded(download),
     declaredSize: fileBody.result?.file_size,
   };
+};
+
+const readResponseBounded = async (response: Response): Promise<Uint8Array> => {
+  const reader = response.body?.getReader();
+  if (!reader) {
+    return new Uint8Array(await response.arrayBuffer());
+  }
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) {
+      break;
+    }
+    chunks.push(value);
+    total += value.byteLength;
+    if (total > MAX_SOURCE_FILE_BYTES) {
+      await reader.cancel();
+      break;
+    }
+  }
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return bytes;
 };
 
 const OPTIONAL_ANSWER_STEPS = new Set([
