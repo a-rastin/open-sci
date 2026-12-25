@@ -26,6 +26,8 @@ name: index
 
 ## A
 
+- [Archive retention](archive-retention.md) — terms wording for private archive retention without indefinite Telegram promises
+
 ## B
 
 ## C
@@ -70,6 +72,8 @@ name: index
 ## R
 
 ## S
+
+- [Shop routing](shop-routing.md) — destination routing, active-association gating, and fail-closed authorization checks
 
 ## T
 
