@@ -54,17 +54,22 @@ export function createTelegramWebhookHandler({
       message.from &&
       message.chat
     ) {
-      const membership = await callTelegram(botToken, "getChatMember", {
-        chat_id: publicChannelId,
-        user_id: message.from.id,
-      });
+      let isMember = false;
+      try {
+        const membership = await callTelegram(botToken, "getChatMember", {
+          chat_id: publicChannelId,
+          user_id: message.from.id,
+        });
+        isMember =
+          membership.ok &&
+          ["member", "administrator", "creator"].includes(
+            (membership.result as { status?: string } | undefined)?.status ?? "",
+          );
+      } catch {
+        isMember = false;
+      }
 
-      if (
-        membership.ok &&
-        ["member", "administrator", "creator"].includes(
-          (membership.result as { status?: string } | undefined)?.status ?? "",
-        )
-      ) {
+      if (isMember) {
         await callTelegram(botToken, "sendMessage", {
           chat_id: message.chat.id,
           text: "منوی فروشگاه",
