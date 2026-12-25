@@ -97,8 +97,11 @@ export function createTelegramWebhookHandler({
       });
 
     const hasActiveCustomerAssociation = async (userId: number): Promise<boolean> => {
-      if (!privateDrfBaseUrl || !workloadCredential) {
+      if (!privateDrfBaseUrl) {
         return true;
+      }
+      if (!workloadCredential) {
+        return false;
       }
       try {
         const response = await fetch(
