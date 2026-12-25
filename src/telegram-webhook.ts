@@ -35,8 +35,25 @@ export function createTelegramWebhookHandler({
         from?: { id: number };
         chat?: { id: number; type?: string };
       };
+      callback_query?: {
+        data?: string;
+        message?: { chat?: { id: number; type?: string } };
+      };
     };
     const message = update.message;
+    const callbackQuery = update.callback_query;
+
+    if (
+      callbackQuery?.data === "support" &&
+      callbackQuery.message?.chat?.type === "private" &&
+      callbackQuery.message.chat
+    ) {
+      await callTelegram(botToken, "sendMessage", {
+        chat_id: callbackQuery.message.chat.id,
+        text: "کاربر گرامی، برای ارتباط با پشتیبانی با آی‌دی زیر در تماس باشید: @open_science_admin",
+      });
+      return new Response(null, { status: 200 });
+    }
 
     if (message?.chat?.type === "private" && message.chat) {
       if (message.text === "/support" || message.text === "/paysupport") {
