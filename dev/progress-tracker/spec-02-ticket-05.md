@@ -1,0 +1,26 @@
+---
+name: progress-tracker-s-02-t-05
+---
+
+# Progress Tracker - Spec - 02 - Ticket - 05
+
+**Status:** implementation complete; automated checks pass, live deployment checks pending.
+
+## Implemented
+- `src/private-drf.ts` adds the `article-writing` service with steps `source_document`, `extra_details`, and `price_offer`, starting that service at `source_document` instead of `university`. The `answer-intake` action accepts a Telegram document descriptor at `source_document`, downloads it with the bot token bounded to 20 MB of actual bytes, rejects empty/over-cap bytes and any declared `file_size` above 20 MB from either the message or `getFile`, and validates content rather than trusting extension or MIME: PDFs need `%PDF-`, no `/Encrypt`, and a valid xref/trailer/object layout; DOCX packages need a valid ZIP central directory containing `[Content_Types].xml` and `word/document.xml`, reject encrypted entries, absolute/backslash/NUL/parent-directory names, disallowed compression methods, and expansion beyond 4 × 20 MB. Accepted answers store only `staged_id`, `content_type`, and `byte_length` in the draft and insert staged bytes into `staged_files`; invalid uploads return 422 `invalid_answer` and leave the step, version, and draft unchanged.
+- `createTelegramWebhookHandler` in `src/telegram-webhook.ts` routes `article-writing` from the shop selection and `start-intake` prompt start, forwards document descriptors at `source_document`, presents the next Persian prompt or offer after acceptance, rejects non-document or failed uploads in Persian and re-renders the source-document prompt without advancing, and never copies unconfirmed files to the private Telegram archive or deletes the Customer's original message. A valid source plus optional text-only `extra_details` reaches Standard 800 Stars/7 days and Rush 950 Stars/3 days; a current selection locks the immutable Quote, with Standard split 400/400.
+- Draft download occurs outside the answer transaction, then association, draft ownership, expiry, version, step, and idempotency key are rechecked under the transaction before staging; a draft that expires mid-download leaves nothing staged and a fresh retry succeeds. `discard-intake` and draft expiry delete the draft's `staged_files` rows in the same transaction that records pending cleanup work. `sweep-due-work` also deletes orphaned staged rows whose draft is gone or whose accepted `source_document` answer no longer references them, recording `staged_file_cleanup` work with only work, draft, and customer identifiers, so queue loss neither keeps revoked files usable nor blocks eventual cleanup.
+
+## TDD coverage
+- 10 Vitest tests in `tests/tdd/spec-02-ticket-05-test-01.ts` through `tests/tdd/spec-02-ticket-05-test-10.ts` cover: a valid PDF source upload and extra-details skip to Standard/Rush offers, Standard Quote lock split 400/400, and no archive copy or Telegram message deletion; oversized bytes despite smaller declared metadata with bounded reading; spoofed type rejection; encrypted PDF and malformed DOCX rejection; unsafe DOCX path-traversal, absolute names, and zip-bomb expansion beyond the 4 × 20 MB bound; immediate staged-file revocation on discard/expiry with durable cleanup under queue failure; expiry during download leaving the stale draft unadvanced and retry usable; orphaned staging sweep after a stale transition keeping a retry usable; valid DOCX upload through private DRF and controlled Telegram staging to a locked Quote; and rejection of declared-oversize `file_size` in message metadata or `getFile`.
+
+## Commit history
+- 16 `s02-t05` commits (10 red test commits `8be3621`, `0c073ae`, `9ef92f0`, `158c9cc`, `1722b07`, `6ae6d8b`, `f7deef2`, `b1cbf21`, `0749fed`, and `9e33731`; 6 green feature commits `83d3962`, `11829ae`, `a71e6c8`, `2186b2b`, `f78d86a`, and `4b5bba2`); staging validation, recheck, cleanup, and the open production-storage question recorded in `dev/why/private-staging.md`, `dev/why/order-intake.md`, and `dev/why/index.md` (`e50904c`).
+
+## Verification
+- `npx vitest run tests/tdd/spec-02-ticket-05-test-*.ts --testTimeout=30000`: 10 files, 10 tests passed.
+- `npm test`: 78 files, 78 tests passed on 2026-12-26.
+- `npx tsc --noEmit`: reports only pre-existing missing Node type declarations (`node:crypto`, `node:zlib`, `Buffer` in `src/manager-dashboard.ts`, `src/private-drf.ts`, and existing test files) and `session` possibly-undefined errors in `src/manager-dashboard.ts` (lines 341, 382, 505), plus ticket-05 test type errors for `Buffer`/`node:zlib` and `Uint8Array` passed as `BodyInit` in `tests/tdd/spec-02-ticket-05-test-05.ts` and `test-09.ts`; no type errors from ticket-05 source logic.
+
+## Unverified deployment checks
+- Live Telegram document download with the bot token, production VPS staging or PostgreSQL storage for staged bytes, real 20 MB stream cutoff and DOCX/PDF parser behavior, deployed queue worker deletion/sweep, and live Telegram rendering of the `source_document` Persian prompt and invalid-file recovery have not been exercised; tests use PGlite as the real local PostgreSQL engine, controlled time, and stubbed Telegram and private DRF boundaries. The production staging storage location remains an open question recorded in `dev/why/private-staging.md`.
