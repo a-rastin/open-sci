@@ -173,8 +173,42 @@ export function createPrivateDrfHandler({
     }
 
     const url = new URL(request.url);
-    if (request.method !== "POST" || url.pathname !== "/private/v1/customer-identity/verify-contact") {
+    if (
+      request.method !== "POST" ||
+      (url.pathname !== "/private/v1/customer-identity/verify-contact" &&
+        url.pathname !== "/private/v1/customer-identity/authorize")
+    ) {
       return new Response(null, { status: 404 });
+    }
+
+    if (url.pathname === "/private/v1/customer-identity/authorize") {
+      let body: VerifyContactBody;
+      try {
+        body = (await request.json()) as VerifyContactBody;
+      } catch {
+        return Response.json({ outcome: "invalid_request" }, { status: 422 });
+      }
+      const actorId = body.actor?.telegram_id;
+      if (
+        typeof actorId !== "number" ||
+        !Number.isSafeInteger(actorId) ||
+        body.chat?.type !== "private"
+      ) {
+        return Response.json({ outcome: "invalid_context" }, { status: 422 });
+      }
+      try {
+        await ensureSchema();
+        const association = await database.query<{ customer_id: string }>(
+          "select customer_id from customer_associations where telegram_id = $1 and active = true",
+          [actorId],
+        );
+        if (association.rows.length > 0) {
+          return Response.json({ outcome: "customer_active" }, { status: 200 });
+        }
+        return Response.json({ outcome: "verification_required" }, { status: 200 });
+      } catch {
+        return Response.json({ outcome: "dependency_unavailable" }, { status: 503 });
+      }
     }
 
     let body: VerifyContactBody;

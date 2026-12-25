@@ -96,6 +96,41 @@ export function createTelegramWebhookHandler({
         text: "برای استفاده از ربات، ابتدا عضو کانال عمومی ما شوید و سپس دوباره /start را بزنید.",
       });
 
+    const hasActiveCustomerAssociation = async (userId: number): Promise<boolean> => {
+      if (!privateDrfBaseUrl || !workloadCredential) {
+        return true;
+      }
+      try {
+        const response = await fetch(
+          `${privateDrfBaseUrl}/private/v1/customer-identity/authorize`,
+          {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: `Bearer ${workloadCredential}`,
+            },
+            body: JSON.stringify({
+              action: "authorize",
+              actor: { telegram_id: userId },
+              chat: { id: userId, type: "private" },
+            }),
+          },
+        );
+        const body = (await response.json().catch(() => null)) as {
+          outcome?: string;
+        } | null;
+        return response.ok && body?.outcome === "customer_active";
+      } catch {
+        return false;
+      }
+    };
+
+    const sendVerificationInstructions = (chatId: number) =>
+      callTelegram(botToken, "sendMessage", {
+        chat_id: chatId,
+        text: "برای دسترسی به این بخش، لطفاً شماره تماس خود را از طریق دکمه اشتراک تماس در ربات تأیید کنید.",
+      });
+
     const sendDestination = async (chatId: number, destination: string) => {
       if (destination === "shop") {
         await callTelegram(botToken, "sendMessage", {
@@ -240,7 +275,14 @@ export function createTelegramWebhookHandler({
           };
           const destination = destinations[command];
           if (destination) {
-            await sendDestination(message.chat.id, destination);
+            if (
+              ["orders", "wallet", "referral"].includes(destination) &&
+              !(await hasActiveCustomerAssociation(message.from.id))
+            ) {
+              await sendVerificationInstructions(message.chat.id);
+            } else {
+              await sendDestination(message.chat.id, destination);
+            }
           }
         } else {
           await sendJoinInstructions(message.chat.id);
@@ -263,7 +305,14 @@ export function createTelegramWebhookHandler({
       const destination = destinations[callbackQuery.data ?? ""];
       if (destination) {
         if (await isMemberOfPublicChannel(callbackQuery.from.id)) {
-          await sendDestination(callbackQuery.message.chat.id, destination);
+          if (
+            ["orders", "wallet", "referral"].includes(destination) &&
+            !(await hasActiveCustomerAssociation(callbackQuery.from.id))
+          ) {
+            await sendVerificationInstructions(callbackQuery.message.chat.id);
+          } else {
+            await sendDestination(callbackQuery.message.chat.id, destination);
+          }
         } else {
           await sendJoinInstructions(callbackQuery.message.chat.id);
         }
