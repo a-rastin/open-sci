@@ -181,7 +181,7 @@ export function createPrivateDrfHandler({
     try {
       body = (await request.json()) as VerifyContactBody;
     } catch {
-      return new Response(null, { status: 422 });
+      return Response.json({ outcome: "invalid_request" }, { status: 422 });
     }
 
     const actorId = body.actor?.telegram_id;
@@ -224,8 +224,6 @@ export function createPrivateDrfHandler({
       }
     }
 
-    await ensureSchema();
-
     const requestHash = createHash("sha256")
       .update(
         JSON.stringify([
@@ -240,31 +238,37 @@ export function createPrivateDrfHandler({
       )
       .digest("hex");
 
-    const result = await database.transaction(async (tx) => {
-      const reserved = await tx.query(
-        "insert into idempotency_keys (idempotency_key, request_hash) values ($1, $2) on conflict (idempotency_key) do nothing returning idempotency_key",
-        [idempotencyKey, requestHash],
-      );
-      if (reserved.rows.length === 0) {
-        const existing = await tx.query<StoredIdempotencyRow>(
-          "select request_hash, status, outcome, customer_id from idempotency_keys where idempotency_key = $1",
-          [idempotencyKey],
+    try {
+      await ensureSchema();
+
+      const result = await database.transaction(async (tx) => {
+        const reserved = await tx.query(
+          "insert into idempotency_keys (idempotency_key, request_hash) values ($1, $2) on conflict (idempotency_key) do nothing returning idempotency_key",
+          [idempotencyKey, requestHash],
         );
-        const stored = existing.rows[0];
-        if (!stored || !sameRequest(stored, requestHash)) {
-          return conflictResult;
+        if (reserved.rows.length === 0) {
+          const existing = await tx.query<StoredIdempotencyRow>(
+            "select request_hash, status, outcome, customer_id from idempotency_keys where idempotency_key = $1",
+            [idempotencyKey],
+          );
+          const stored = existing.rows[0];
+          if (!stored || !sameRequest(stored, requestHash)) {
+            return conflictResult;
+          }
+          return storedResult(stored);
         }
-        return storedResult(stored);
-      }
 
-      const mutation = await performMutation(tx, actorId, phone);
-      await tx.query(
-        "update idempotency_keys set status = $2, outcome = $3, customer_id = $4 where idempotency_key = $1",
-        [idempotencyKey, mutation.status, mutation.outcome, mutation.customerId],
-      );
-      return mutation;
-    });
+        const mutation = await performMutation(tx, actorId, phone);
+        await tx.query(
+          "update idempotency_keys set status = $2, outcome = $3, customer_id = $4 where idempotency_key = $1",
+          [idempotencyKey, mutation.status, mutation.outcome, mutation.customerId],
+        );
+        return mutation;
+      });
 
-    return respond(result);
+      return respond(result);
+    } catch {
+      return Response.json({ outcome: "dependency_unavailable" }, { status: 503 });
+    }
   };
 }
