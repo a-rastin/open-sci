@@ -12,6 +12,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) · Versioning: 
 ## [Unreleased]
 
 ### Added
+- **[transfer-access]** Customer access transfer through incumbent-private-chat approval with 15-minute single-use opaque tokens, atomic association swap, sibling-token invalidation, non-disclosing pending replies, and commerce attempts bound to access with preserved payer/destination evidence and ineligible unpaid attempts on transfer. (`src/private-drf.ts`, `createPrivateDrfHandler`; `src/telegram-webhook.ts`, `createTelegramWebhookHandler`)
 - **[shop-routing]** Persian shop command and menu routing with per-action channel membership rechecks, active-association gating for Customer-specific destinations, fail-closed private DRF authorization, and archive-retention terms without archive references. (`src/telegram-webhook.ts`, `createTelegramWebhookHandler`)
 - **[manager-auth]** Password+TOTP Manager sign-in with secure cookies, permissions, CSRF, 30-minute idle/8-hour absolute session expiry, sign-in rate limiting, operator-assisted MFA recovery, offboarding session revocation, and file access scoped to owning Order/Revision Request routes. (`src/manager-dashboard.ts`, `createManagerDashboard`, `offboardManager`, `recoverManagerMfa`)
 - **[shop-entry]** Public Telegram webhook with secret validation, membership-gated Persian shop menu, membership-independent Support commands, and fail-closed membership checks. (`src/telegram-webhook.ts`, `createTelegramWebhookHandler`)
