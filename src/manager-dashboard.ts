@@ -13,9 +13,17 @@ type PriceEntry = {
   basePrice: number;
 };
 
+type FileRecord = {
+  id: string;
+  orderId?: string;
+  revisionRequestId?: string;
+  content: string;
+};
+
 type ManagerDashboardOptions = {
   managers: ManagerAccount[];
   prices?: PriceEntry[];
+  files?: FileRecord[];
   now: () => Date;
 };
 
@@ -76,7 +84,7 @@ const readCookie = (request: Request, name: string): string | null => {
 const IDLE_TIMEOUT_MS = 30 * 60_000;
 const ABSOLUTE_TIMEOUT_MS = 8 * 60 * 60_000;
 
-export const createManagerDashboard = ({ managers, prices = [], now }: ManagerDashboardOptions) => {
+export const createManagerDashboard = ({ managers, prices = [], files = [], now }: ManagerDashboardOptions) => {
   const sessions = new Map<string, { name: string; signedInAt: number; lastActivityAt: number }>();
   const failedSignIns = new Map<string, number>();
   const offboarded = new Set<string>();
@@ -223,8 +231,47 @@ export const createManagerDashboard = ({ managers, prices = [], now }: ManagerDa
     return new Response(null, { status: 204 });
   };
 
+  const handleFile = async (request: Request, owner: "orderId" | "revisionRequestId", ownerId: string, fileId: string): Promise<Response> => {
+    const token = readCookie(request, "manager_session");
+    const session = token ? sessions.get(token) : undefined;
+    const currentTime = now().getTime();
+    if (
+      session &&
+      (currentTime - session.lastActivityAt >= IDLE_TIMEOUT_MS || currentTime - session.signedInAt >= ABSOLUTE_TIMEOUT_MS)
+    ) {
+      if (token) sessions.delete(token);
+      return new Response(null, { status: 401 });
+    }
+    const manager = session ? managers.find((candidate) => candidate.name === session.name) : undefined;
+    if (!manager) {
+      return new Response(null, { status: 401 });
+    }
+    session.lastActivityAt = currentTime;
+
+    if (!manager.permissions?.includes("fulfilment")) {
+      return new Response(null, { status: 403 });
+    }
+
+    const file = files.find((candidate) => candidate.id === fileId && candidate[owner] === ownerId);
+    if (!file) {
+      return new Response(null, { status: 404 });
+    }
+
+    return new Response(file.content, { status: 200 });
+  };
+
   const handleDashboardRequest = async (request: Request): Promise<Response> => {
     const url = new URL(request.url);
+
+    const orderFile = url.pathname.match(/^\/managers\/orders\/([^/]+)\/files\/([^/]+)$/);
+    if (request.method === "GET" && orderFile) {
+      return handleFile(request, "orderId", decodeURIComponent(orderFile[1]), decodeURIComponent(orderFile[2]));
+    }
+
+    const revisionFile = url.pathname.match(/^\/managers\/revision-requests\/([^/]+)\/files\/([^/]+)$/);
+    if (request.method === "GET" && revisionFile) {
+      return handleFile(request, "revisionRequestId", decodeURIComponent(revisionFile[1]), decodeURIComponent(revisionFile[2]));
+    }
 
     if (request.method === "POST" && url.pathname === "/managers/sign-in") {
       return signIn(request);
