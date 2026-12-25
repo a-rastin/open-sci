@@ -227,6 +227,78 @@ const FILE_ANSWER_STEPS = new Set([
 ]);
 
 const MAX_SOURCE_FILE_BYTES = 20 * 1024 * 1024;
+const DOCX_MIME =
+  "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+const XLSX_MIME =
+  "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+const SAV_MIME = "application/x-spss-sav";
+const DOCUMENT_CONTENT_TYPES = new Set(["application/pdf", DOCX_MIME]);
+const STUDY_DATA_CONTENT_TYPES = new Set(["text/csv", XLSX_MIME, SAV_MIME]);
+
+const validateCsv = (bytes: Uint8Array): boolean => {
+  let text: string;
+  try {
+    text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    return false;
+  }
+  if (text.charCodeAt(0) === 0xfeff) {
+    text = text.slice(1);
+  }
+  if (/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(text)) {
+    return false;
+  }
+  const normalized = text.replace(/\r\n?/g, "\n");
+  const rows: string[][] = [];
+  let row: string[] = [];
+  let field = "";
+  let inQuotes = false;
+  for (let i = 0; i < normalized.length; i += 1) {
+    const ch = normalized[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (normalized[i + 1] === '"') {
+          field += '"';
+          i += 1;
+        } else {
+          inQuotes = false;
+        }
+      } else {
+        field += ch;
+      }
+    } else if (ch === '"') {
+      if (field.length > 0) {
+        return false;
+      }
+      inQuotes = true;
+    } else if (ch === ",") {
+      row.push(field);
+      field = "";
+    } else if (ch === "\n") {
+      row.push(field);
+      rows.push(row);
+      row = [];
+      field = "";
+    } else {
+      field += ch;
+    }
+  }
+  if (inQuotes) {
+    return false;
+  }
+  if (field.length > 0 || row.length > 0) {
+    row.push(field);
+    rows.push(row);
+  }
+  if (rows.length < 2) {
+    return false;
+  }
+  const width = rows[0].length;
+  if (width < 2) {
+    return false;
+  }
+  return rows.every((cells) => cells.length === width);
+};
 
 const validateSourceFile = (
   bytes: Uint8Array,
@@ -274,11 +346,21 @@ const validateSourceFile = (
     bytes[2] === 0x03 &&
     bytes[3] === 0x04
   ) {
-    return isValidDocxPackage(bytes)
-      ? "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-      : null;
+    if (isValidOoxmlPackage(bytes, "word/document.xml")) {
+      return DOCX_MIME;
+    }
+    return isValidOoxmlPackage(bytes, "xl/workbook.xml") ? XLSX_MIME : null;
   }
-  return null;
+  if (
+    bytes.byteLength >= 176 &&
+    bytes[0] === 0x24 &&
+    bytes[1] === 0x46 &&
+    bytes[2] === 0x4c &&
+    bytes[3] === 0x32
+  ) {
+    return SAV_MIME;
+  }
+  return validateCsv(bytes) ? "text/csv" : null;
 };
 
 const readZipU16 = (bytes: Uint8Array, offset: number): number =>
@@ -293,7 +375,7 @@ const readZipU32 = (bytes: Uint8Array, offset: number): number =>
 
 const MAX_DOCX_EXPANDED_BYTES = 4 * MAX_SOURCE_FILE_BYTES;
 
-const isValidDocxPackage = (bytes: Uint8Array): boolean => {
+const isValidOoxmlPackage = (bytes: Uint8Array, mainPart: string): boolean => {
   if (bytes.byteLength < 22) {
     return false;
   }
@@ -385,7 +467,7 @@ const isValidDocxPackage = (bytes: Uint8Array): boolean => {
   } catch {
     return false;
   }
-  return names.has("[Content_Types].xml") && names.has("word/document.xml");
+  return names.has("[Content_Types].xml") && names.has(mainPart);
 };
 
 const downloadTelegramFile = async (
@@ -1395,7 +1477,11 @@ export function createPrivateDrfHandler({
               body.file?.file_size,
               downloaded.declaredSize,
             ]);
-            if (!contentType) {
+            const allowedContentTypes =
+              field === "study_data_file"
+                ? STUDY_DATA_CONTENT_TYPES
+                : DOCUMENT_CONTENT_TYPES;
+            if (!contentType || !allowedContentTypes.has(contentType)) {
               return Response.json({ outcome: "invalid_answer" }, { status: 422 });
             }
             staged = {
