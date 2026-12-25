@@ -77,6 +77,8 @@ name: index
 
 ## T
 
+- [Transfer access](transfer-access.md) — opaque pending transfers, atomic approval revalidation, and attempt evidence across transfer
+
 ## U
 
 ## V

@@ -33,7 +33,7 @@ Spaces, punctuation, leading `00`, and Telegram's `+`-less `98...` prefix are no
 
 **Id:** 63f0c012-8d37-4af5-ac03-5cf09efb8227
 **Type:** decision
-**Status:** active
+**Status:** superseded
 **Evidence:** confirmed
 **Source:** dev/tickets/spec-01/ticket-02.md; dev/system-design.md §3 and §9; tests/tdd/spec-01-ticket-02-test-03.ts; tests/tdd/spec-01-ticket-02-test-04.ts; commits 4dcb3b7, 96995c2
 
@@ -42,4 +42,5 @@ One normalized phone owns one Customer and one Telegram user has at most one act
 **Reason:** the phone owner and the current Telegram association are separate facts; until the transfer/recovery flow exists, a newly sharing account must not receive another Customer's association or learn that the Customer exists. Returning the existing Customer on repeat verification makes retries safe without creating a second Customer.
 
 **Rejected alternative:** disclose the existing Customer or automatically move the association when a second Telegram account shares the same phone. Rejected because a shared phone alone is not transfer approval; transfer requires incumbent or corroborated Manager approval in a later ticket, and the response must not leak whether another account owns the number.
-**Revisit when:** ticket 04 adds the transfer-request and recovery flow.
+
+**Superseded by:** the transfer flow in [transfer access](transfer-access.md). A competing phone claim now returns an opaque `transfer_pending` response instead of 409 `conflict`, while the non-disclosure and single-active-association rules remain active.
