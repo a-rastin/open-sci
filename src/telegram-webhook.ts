@@ -574,10 +574,11 @@ export function createTelegramWebhookHandler({
             );
           }
         } else {
-          await callTelegram(botToken, "sendMessage", {
-            chat_id: options.chatId,
-            text: "پاسخ نامعتبر است. لطفاً دوباره تلاش کنید.",
-          });
+          await intakePrompt(
+            options.chatId,
+            options.draft.step,
+            options.draft.service,
+          );
         }
       } catch {
         await callTelegram(botToken, "sendMessage", {
