@@ -202,8 +202,9 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
       };
 
       const service = String(form.get("service") ?? "");
-      const degree = String(form.get("degree") ?? "");
+      const rawDegree = String(form.get("degree") ?? "");
       const basePrice = parseInteger(form.get("basePrice"));
+      const degree = rawDegree || (basePrice !== null ? "all" : "");
       const standardDays = parseInteger(form.get("standardDays"));
       const rushDays = parseInteger(form.get("rushDays"));
       const rushSurcharge = parseInteger(form.get("rushSurcharge"));
@@ -212,15 +213,15 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
 
       if (
         !service ||
-        !degree ||
-        basePrice === null ||
+        (basePrice === null && rawDegree !== "") ||
         standardDays === null ||
         rushDays === null ||
         rushSurcharge === null ||
         version === null ||
-        basePrice < 2 ||
-        basePrice > maxInvoiceableStars ||
-        basePrice + rushSurcharge > maxInvoiceableStars ||
+        (basePrice !== null &&
+          (basePrice < 2 ||
+            basePrice > maxInvoiceableStars ||
+            basePrice + rushSurcharge > maxInvoiceableStars)) ||
         standardDays <= 0 ||
         rushDays <= 0 ||
         rushDays >= standardDays ||
@@ -242,28 +243,32 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
           if (Number(services.rows[0].version) !== version) {
             return 409;
           }
-          const degreeRow = await tx.query(
-            "select 1 from catalog_prices where service = $1 and degree = $2",
-            [service, degree],
-          );
-          if (degreeRow.rows.length === 0) {
-            return 404;
+          if (basePrice !== null) {
+            const degreeRow = await tx.query(
+              "select 1 from catalog_prices where service = $1 and degree = $2",
+              [service, degree],
+            );
+            if (degreeRow.rows.length === 0) {
+              return 404;
+            }
           }
           await tx.query(
             "update catalog_services set standard_days = $2, rush_days = $3, rush_surcharge = $4, version = version + 1 where service = $1",
             [service, standardDays, rushDays, rushSurcharge],
           );
-          await tx.query(
-            "update catalog_prices set base_price = $3 where service = $1 and degree = $2",
-            [service, degree, basePrice],
-          );
+          if (basePrice !== null) {
+            await tx.query(
+              "update catalog_prices set base_price = $3 where service = $1 and degree = $2",
+              [service, degree, basePrice],
+            );
+          }
           await tx.query(
             "insert into audit_entries (manager, role, target, reason, created_at) values ($1, $2, $3, $4, $5)",
             [
               manager.name,
               "prices",
-              `${service}:${degree}`,
-              `standardDays=${standardDays}; rushDays=${rushDays}; rushSurcharge=${rushSurcharge}; basePrice=${basePrice}`,
+              degree ? `${service}:${degree}` : service,
+              `standardDays=${standardDays}; rushDays=${rushDays}; rushSurcharge=${rushSurcharge}${basePrice !== null ? `; basePrice=${basePrice}` : ""}`,
               now(),
             ],
           );
