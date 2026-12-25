@@ -1,4 +1,5 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import type { PGlite } from "@electric-sql/pglite";
 
 type ManagerAccount = {
   name: string;
@@ -24,6 +25,7 @@ type ManagerDashboardOptions = {
   managers: ManagerAccount[];
   prices?: PriceEntry[];
   files?: FileRecord[];
+  database?: PGlite;
   now: () => Date;
 };
 
@@ -84,11 +86,26 @@ const readCookie = (request: Request, name: string): string | null => {
 const IDLE_TIMEOUT_MS = 30 * 60_000;
 const ABSOLUTE_TIMEOUT_MS = 8 * 60 * 60_000;
 
-export const createManagerDashboard = ({ managers, prices = [], files = [], now }: ManagerDashboardOptions) => {
+const RECOVERY_SCHEMA = `
+  create table if not exists audit_entries (
+    id serial primary key,
+    manager text not null,
+    role text not null,
+    target text not null,
+    reason text not null,
+    created_at timestamptz not null default now()
+  );
+  alter table pending_transfers add column if not exists version integer not null default 1;
+`;
+
+export const createManagerDashboard = ({ managers, prices = [], files = [], database, now }: ManagerDashboardOptions) => {
   const sessions = new Map<string, { name: string; signedInAt: number; lastActivityAt: number }>();
   const failedSignIns = new Map<string, number>();
   const offboarded = new Set<string>();
   const priceEntries = prices.map((entry) => ({ ...entry }));
+  let recoverySchemaReady: Promise<unknown> | undefined;
+  const ensureRecoverySchema = () =>
+    (recoverySchemaReady ??= database!.exec(RECOVERY_SCHEMA));
 
   const signIn = async (request: Request): Promise<Response> => {
     let name = "";
@@ -231,6 +248,122 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], now 
     return new Response(null, { status: 204 });
   };
 
+  const handleRecovery = async (request: Request): Promise<Response> => {
+    const token = readCookie(request, "manager_session");
+    const session = token ? sessions.get(token) : undefined;
+    const currentTime = now().getTime();
+    if (
+      session &&
+      (currentTime - session.lastActivityAt >= IDLE_TIMEOUT_MS || currentTime - session.signedInAt >= ABSOLUTE_TIMEOUT_MS)
+    ) {
+      if (token) sessions.delete(token);
+      return new Response(null, { status: 401 });
+    }
+    const manager = session ? managers.find((candidate) => candidate.name === session.name) : undefined;
+    if (!manager) {
+      return new Response(null, { status: 401 });
+    }
+    session.lastActivityAt = currentTime;
+
+    const csrfCookie = readCookie(request, "manager_csrf");
+    const csrfHeader = request.headers.get("x-csrf-token");
+    if (!csrfCookie || !csrfHeader || !safeEqual(csrfCookie, csrfHeader)) {
+      return new Response(null, { status: 403 });
+    }
+
+    if (!manager.permissions?.includes("customer-access-recovery")) {
+      return new Response(null, { status: 403 });
+    }
+
+    let form: FormData;
+    try {
+      form = await request.formData();
+    } catch {
+      return new Response(null, { status: 400 });
+    }
+    const totp = String(form.get("totp") ?? "");
+    if (!safeEqual(totp, generateTotp(manager.totpSecret, currentTime))) {
+      return new Response(null, { status: 403 });
+    }
+
+    const customerId = String(form.get("customerId") ?? "");
+    const action = String(form.get("action") ?? "");
+    const pendingAssociationId = String(form.get("pendingAssociationId") ?? "");
+    const version = Number(form.get("version") ?? "");
+    const reason = String(form.get("reason") ?? "");
+    const corroboration = String(form.get("corroboration") ?? "");
+    if (
+      action !== "approve-transfer" ||
+      !customerId ||
+      !pendingAssociationId ||
+      !Number.isSafeInteger(version) ||
+      !reason ||
+      corroboration.trim().length === 0
+    ) {
+      return new Response(null, { status: 422 });
+    }
+
+    try {
+      await ensureRecoverySchema();
+      const outcome = await database!.transaction(async (tx) => {
+        const pending = await tx.query<{
+          status: string;
+          version: number;
+          incumbent_telegram_id: string;
+          new_telegram_id: string;
+        }>(
+          "select status, version, incumbent_telegram_id, new_telegram_id from pending_transfers where approval_token = $1 and customer_id = $2",
+          [pendingAssociationId, customerId],
+        );
+        if (pending.rows.length === 0) {
+          return 404;
+        }
+        const row = pending.rows[0];
+        if (row.status !== "pending" || Number(row.version) !== version) {
+          return 409;
+        }
+        const linkedElsewhere = await tx.query(
+          "select 1 from customer_associations where telegram_id = $1 and active = true and customer_id <> $2",
+          [row.new_telegram_id, customerId],
+        );
+        if (linkedElsewhere.rows.length > 0) {
+          return 409;
+        }
+        const claimed = await tx.query(
+          "update pending_transfers set status = 'used', version = version + 1 where approval_token = $1 and status = 'pending' and version = $2 returning approval_token",
+          [pendingAssociationId, version],
+        );
+        if (claimed.rows.length === 0) {
+          return 409;
+        }
+        await tx.query(
+          "update customer_associations set active = false where telegram_id = $1",
+          [row.incumbent_telegram_id],
+        );
+        await tx.query(
+          "insert into customer_associations (telegram_id, customer_id, active) values ($1, $2, true) on conflict (telegram_id) do update set customer_id = excluded.customer_id, active = true",
+          [row.new_telegram_id, customerId],
+        );
+        await tx.query(
+          "update commerce_attempts set status = 'ineligible' where status = 'unpaid' and customer_id = $1 and payer_telegram_id = $2",
+          [customerId, row.incumbent_telegram_id],
+        );
+        await tx.query(
+          "update pending_transfers set status = 'invalidated' where status = 'pending' and customer_id = $2 and incumbent_telegram_id = $3 and approval_token <> $1",
+          [pendingAssociationId, customerId, row.incumbent_telegram_id],
+        );
+        await tx.query(
+          "insert into audit_entries (manager, role, target, reason, created_at) values ($1, $2, $3, $4, $5)",
+          [manager.name, "manager", customerId, reason, now()],
+        );
+        return 204;
+      });
+      return new Response(null, { status: outcome });
+    } catch {
+      return new Response(null, { status: 503 });
+    }
+  };
+
   const handleFile = async (request: Request, owner: "orderId" | "revisionRequestId", ownerId: string, fileId: string): Promise<Response> => {
     const token = readCookie(request, "manager_session");
     const session = token ? sessions.get(token) : undefined;
@@ -282,7 +415,7 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], now 
     }
 
     if (request.method === "POST" && url.pathname === "/managers/customer-access-recovery") {
-      return handleDecision(request, "customer-access-recovery");
+      return database ? handleRecovery(request) : handleDecision(request, "customer-access-recovery");
     }
 
     if (request.method === "POST" && url.pathname === "/managers/refund-decisions") {
