@@ -1,4 +1,5 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { inflateRawSync } from "node:zlib";
 import type { PGlite } from "@electric-sql/pglite";
 
 import { DEGREE_LABELS, SERVICE_LABELS, STUDY_TYPES, ensurePriceCatalog, readCatalog } from "./price-catalog";
@@ -242,9 +243,118 @@ const validateSourceFile = (
     bytes[2] === 0x03 &&
     bytes[3] === 0x04
   ) {
-    return "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+    return isValidDocxPackage(bytes)
+      ? "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+      : null;
   }
   return null;
+};
+
+const readZipU16 = (bytes: Uint8Array, offset: number): number =>
+  bytes[offset] | (bytes[offset + 1] << 8);
+
+const readZipU32 = (bytes: Uint8Array, offset: number): number =>
+  (bytes[offset] |
+    (bytes[offset + 1] << 8) |
+    (bytes[offset + 2] << 16) |
+    (bytes[offset + 3] << 24)) >>>
+  0;
+
+const MAX_DOCX_EXPANDED_BYTES = 4 * MAX_SOURCE_FILE_BYTES;
+
+const isValidDocxPackage = (bytes: Uint8Array): boolean => {
+  if (bytes.byteLength < 22) {
+    return false;
+  }
+  let eocd = -1;
+  const minEocd = Math.max(0, bytes.byteLength - 22 - 0xffff);
+  for (let offset = bytes.byteLength - 22; offset >= minEocd; offset -= 1) {
+    if (readZipU32(bytes, offset) === 0x06054b50) {
+      eocd = offset;
+      break;
+    }
+  }
+  if (eocd < 0) {
+    return false;
+  }
+  const entryCount = readZipU16(bytes, eocd + 10);
+  const directorySize = readZipU32(bytes, eocd + 12);
+  const directoryOffset = readZipU32(bytes, eocd + 16);
+  if (
+    directoryOffset + directorySize > eocd ||
+    directoryOffset + directorySize > bytes.byteLength
+  ) {
+    return false;
+  }
+  const names = new Set<string>();
+  let cursor = directoryOffset;
+  let totalExpanded = 0;
+  try {
+    for (let index = 0; index < entryCount; index += 1) {
+      if (
+        cursor + 46 > directoryOffset + directorySize ||
+        readZipU32(bytes, cursor) !== 0x02014b50
+      ) {
+        return false;
+      }
+      const flags = readZipU16(bytes, cursor + 8);
+      const method = readZipU16(bytes, cursor + 10);
+      const compressedSize = readZipU32(bytes, cursor + 20);
+      const uncompressedSize = readZipU32(bytes, cursor + 24);
+      const nameLength = readZipU16(bytes, cursor + 28);
+      const extraLength = readZipU16(bytes, cursor + 30);
+      const commentLength = readZipU16(bytes, cursor + 32);
+      const localOffset = readZipU32(bytes, cursor + 42);
+      const nameStart = cursor + 46;
+      const nextCursor = nameStart + nameLength + extraLength + commentLength;
+      if (nextCursor > directoryOffset + directorySize) {
+        return false;
+      }
+      const name = new TextDecoder(flags & 0x800 ? "utf-8" : "latin1").decode(
+        bytes.subarray(nameStart, nameStart + nameLength),
+      );
+      if (
+        name.length === 0 ||
+        name.startsWith("/") ||
+        name.includes("\\") ||
+        name.includes("\0") ||
+        name.split("/").includes("..")
+      ) {
+        return false;
+      }
+      if ((flags & 1) !== 0 || (method !== 0 && method !== 8)) {
+        return false;
+      }
+      if (uncompressedSize > MAX_DOCX_EXPANDED_BYTES - totalExpanded) {
+        return false;
+      }
+      if (localOffset + 30 > bytes.byteLength || readZipU32(bytes, localOffset) !== 0x04034b50) {
+        return false;
+      }
+      const dataStart =
+        localOffset + 30 + readZipU16(bytes, localOffset + 26) + readZipU16(bytes, localOffset + 28);
+      const dataEnd = dataStart + compressedSize;
+      if (dataEnd > bytes.byteLength) {
+        return false;
+      }
+      const payload = bytes.subarray(dataStart, dataEnd);
+      const expanded =
+        method === 0
+          ? payload
+          : inflateRawSync(payload, {
+              maxOutputLength: MAX_DOCX_EXPANDED_BYTES - totalExpanded,
+            });
+      totalExpanded += expanded.byteLength;
+      if (totalExpanded > MAX_DOCX_EXPANDED_BYTES) {
+        return false;
+      }
+      names.add(name);
+      cursor = nextCursor;
+    }
+  } catch {
+    return false;
+  }
+  return names.has("[Content_Types].xml") && names.has("word/document.xml");
 };
 
 const downloadTelegramFile = async (
