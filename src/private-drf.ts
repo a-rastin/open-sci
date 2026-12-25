@@ -9,9 +9,13 @@ type PrivateDrfHandlerOptions = {
 type VerifyContactBody = {
   update_id?: unknown;
   action?: unknown;
-  actor?: { telegram_id?: unknown };
+  actor?: { telegram_id?: unknown; username?: unknown };
   chat?: { id?: unknown; type?: unknown };
   contact?: { user_id?: unknown; phone_number?: unknown };
+  forwarded?: unknown;
+  forward_origin?: unknown;
+  username?: unknown;
+  intake?: unknown;
 };
 
 const normalizePhone = (raw: unknown): string | null => {
@@ -82,6 +86,11 @@ export function createPrivateDrfHandler({ workloadCredential, database }: Privat
       !Number.isSafeInteger(actorId) ||
       body.chat?.type !== "private" ||
       contactUserId !== actorId ||
+      body.forwarded === true ||
+      body.forward_origin !== undefined ||
+      body.actor?.username !== undefined ||
+      body.username !== undefined ||
+      body.intake !== undefined ||
       !phone
     ) {
       return Response.json({ outcome: "invalid_contact" }, { status: 422 });
