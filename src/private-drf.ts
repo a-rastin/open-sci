@@ -745,6 +745,21 @@ export function createPrivateDrfHandler({
             await tx.query("delete from staged_files where draft_id = $1", [row.id]);
             await tx.query("delete from order_drafts where id = $1", [row.id]);
           }
+          const orphans = await tx.query<{
+            id: string;
+            draft_id: string;
+            customer_id: string;
+          }>(
+            "select s.id, s.draft_id, s.customer_id from staged_files s left join order_drafts d on d.id = s.draft_id where d.id is null or coalesce(d.answers->'source_document'->>'staged_id', '') <> s.id",
+          );
+          for (const row of orphans.rows) {
+            const workId = randomUUID();
+            await tx.query(
+              "insert into work_items (id, kind, draft_id, customer_id) values ($1, 'staged_file_cleanup', $2, $3)",
+              [workId, row.draft_id, row.customer_id],
+            );
+            await tx.query("delete from staged_files where id = $1", [row.id]);
+          }
           const work = await tx.query<{
             id: string;
             kind: string;
