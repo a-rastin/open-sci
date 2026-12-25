@@ -67,6 +67,7 @@ export function createTelegramWebhookHandler({
       update_id?: number;
       message?: {
         text?: string;
+        caption?: string;
         document?: unknown;
         photo?: unknown;
         from?: { id: number };
@@ -790,6 +791,11 @@ export function createTelegramWebhookHandler({
                 draft_id: draft.id,
                 version: draft.version,
                 field: draft.step,
+                ...(draft.step === "comments" &&
+                typeof message.caption === "string" &&
+                message.caption.trim().length > 0
+                  ? { value: message.caption }
+                  : {}),
                 file: {
                   file_id: document.file_id,
                   file_unique_id: document.file_unique_id,
