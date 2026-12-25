@@ -1,0 +1,26 @@
+---
+name: progress-tracker-s-02-t-02
+---
+
+# Progress Tracker - Spec - 02 - Ticket - 02
+
+**Status:** implementation complete; automated checks pass, live deployment checks pending.
+
+## Implemented
+- `src/telegram-webhook.ts` handles `/purchase` and its menu equivalent (`shop`) with the six Research Services in requirements order; selecting thesis proposal writing requires public-channel membership and an active Customer association, then calls the private DRF `start-intake` action before prompting for university. The same handler drives the Persian intake prompts in the prescribed order—university, Degree (five choices from `DEGREE_LABELS`), Major (free text), proposal title, study type (ten choices from `STUDY_TYPES`), student, supervisor, optional advisor, optional extra details—with explicit Persian skip buttons, and renders the Price Offer with both alternatives' totals and delivery days and Standard/Rush inline buttons keyed to the draft/version. At `extra_details`, documents and photos are rejected in Persian without calling the private DRF or advancing the draft; a `stale_offer` response redisplays the refreshed offer.
+- `src/price-catalog.ts` adds the ten-entry `STUDY_TYPES` constant shared by the bot prompt, callback resolution, and private DRF validation.
+- `createPrivateDrfHandler` in `src/private-drf.ts` adds the `/private/v1/intake` mutations and `/private/v1/intake/read` read: `start-intake` replaces the Customer's live draft with a version-1 draft at `university` (60-minute expiry) owned by the active Customer association; `read-intake` reads that Customer's draft; `answer-intake` validates actor ownership, draft version, current step, Degree/value membership, non-empty answers, optional-only skips stored as `null`, and extra-details text of at most 500 words (accepting 500, rejecting 501), advancing a valid answer only on success and rejecting invalid answers with 422 `invalid_answer` without advancing the step/version; entering `price_offer` snapshots both alternatives' totals and delivery days in `offer`. `select-offer` requires the exact draft/version and re-reads current catalog terms in the locking transaction, comparing all four displayed values (both totals and both durations); any difference increments the draft version, stores the refreshed offer, clears any Quote, and returns 409 `stale_offer` so old callbacks cannot select it. A current selection locks an immutable `quote` snapshot containing selected option, total, delivery days, catalog version, Degree, draft version, and installment amounts with deposit `floor(total / 2)` and final payment the remainder (801 Stars → 400 + 401); later Manager edits and repeated selections return the existing `quote_locked` unchanged, and locking creates no Order or Installment Payment records. All actions use the shared private DRF idempotency convention keyed by `update_id:<action>`, returning typed outcomes (`draft_started`, `draft_read`, `answer_accepted`, `quote_locked`, `stale_offer`, `invalid_answer`, `stale_version`, `forbidden`, `not_found`, `conflict`, `dependency_unavailable`).
+
+## TDD coverage
+- 5 Vitest tests in `tests/tdd/spec-02-ticket-02-test-01.ts` through `tests/tdd/spec-02-ticket-02-test-05.ts` cover the six Research Services on `/purchase` and its menu action with Customer-owned versioned draft start; ordered Persian prompts, five Degree and ten study-type choices, free-text Major, optional skips, invalid-answer rejection, and ownership/version guards; both alternatives presented and stored, price-offer refresh after Manager term changes including unselected-option and duration-only changes, stale callback rejection, and current-selection locking; an odd 801-Star total locking a 400 + 401 Quote with catalog provenance that survives later Manager edits and callbacks without creating Order or Installment Payment records; and extra-details skip storing `null` while attachments or non-text messages are rejected in Persian without advancing the draft.
+
+## Commit history
+- 10 `s02-t02` commits (5 red test commits `fa9463c`, `64953f2`, `0587477`, `6045510`, and `e33f69c`; 5 green feature commits `4e1fc5a`, `0c1601b`, `37ca91b`, `79efc83`, and `442f9d5`); intake and quote rationale recorded in `dev/why/order-intake.md` and `dev/why/pricing.md` (`c1e51e1`).
+
+## Verification
+- `npx vitest run tests/tdd/spec-02-ticket-02-test-*.ts --testTimeout=30000`: 5 files, 5 tests passed.
+- `npm test`: 59 files, 59 tests passed.
+- `npx tsc --noEmit`: reports only the pre-existing missing Node types (`node:crypto`, `Buffer` in `src/manager-dashboard.ts`, `src/private-drf.ts`, and ticket-05/06 tests) and `session` possibly-undefined errors in `src/manager-dashboard.ts` (lines 341, 382, 505); no errors from ticket-02 source or tests.
+
+## Unverified deployment checks
+- Real Telegram intake delivery with Persian glyphs, inline Degree/study-type/skip/offer buttons, and document/photo rejection; live Django/Unfold Manager pricing edits racing a Customer's offer selection; production PostgreSQL persistence of `order_drafts` answers/offer/quote and idempotency replay; and real callback delivery of stale offers have not been exercised against live infrastructure; tests use PGlite as the real local PostgreSQL engine and stubbed Telegram and private DRF boundaries.
