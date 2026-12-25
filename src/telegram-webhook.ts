@@ -8,11 +8,13 @@ async function callTelegram(
   botToken: string | undefined,
   method: string,
   body: Record<string, unknown>,
+  signal?: AbortSignal,
 ) {
   const response = await fetch(`https://api.telegram.org/bot${botToken}/${method}`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
+    signal,
   });
   return (await response.json()) as { ok: boolean; result?: unknown };
 }
@@ -72,11 +74,18 @@ export function createTelegramWebhookHandler({
       message.chat
     ) {
       let isMember = false;
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 15_000);
       try {
-        const membership = await callTelegram(botToken, "getChatMember", {
-          chat_id: publicChannelId,
-          user_id: message.from.id,
-        });
+        const membership = await callTelegram(
+          botToken,
+          "getChatMember",
+          {
+            chat_id: publicChannelId,
+            user_id: message.from.id,
+          },
+          controller.signal,
+        );
         isMember =
           membership.ok &&
           ["member", "administrator", "creator"].includes(
@@ -84,6 +93,8 @@ export function createTelegramWebhookHandler({
           );
       } catch {
         isMember = false;
+      } finally {
+        clearTimeout(timeout);
       }
 
       if (isMember) {
