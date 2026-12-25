@@ -742,6 +742,7 @@ export function createPrivateDrfHandler({
           );
           for (const row of expired.rows) {
             await recordDraftCleanup(tx, row.id, row.customer_id);
+            await tx.query("delete from staged_files where draft_id = $1", [row.id]);
             await tx.query("delete from order_drafts where id = $1", [row.id]);
           }
           const work = await tx.query<{
@@ -1568,6 +1569,9 @@ export function createPrivateDrfHandler({
               const workId = draftId
                 ? await recordDraftCleanup(tx, draftId, customerId)
                 : undefined;
+              if (draftId) {
+                await tx.query("delete from staged_files where draft_id = $1", [draftId]);
+              }
               await tx.query("delete from order_drafts where customer_id = $1", [customerId]);
               await tx.query(
                 "update idempotency_keys set status = $2, outcome = $3, customer_id = $4 where idempotency_key = $1",
