@@ -218,7 +218,19 @@ const validateSourceFile = (
   }
   const text = new TextDecoder("latin1").decode(bytes);
   if (text.startsWith("%PDF-")) {
-    if (!text.includes("%%EOF") || text.includes("/Encrypt")) {
+    if (text.includes("/Encrypt")) {
+      return null;
+    }
+    const startxref = text.match(/startxref\s+(\d+)\s+%%EOF\s*$/);
+    if (!startxref) {
+      return null;
+    }
+    const xrefOffset = Number(startxref[1]);
+    if (
+      !text.startsWith("xref", xrefOffset) ||
+      !text.includes("trailer") ||
+      !/\d+\s+\d+\s+obj\b/.test(text)
+    ) {
       return null;
     }
     return "application/pdf";
