@@ -1,6 +1,8 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import type { PGlite } from "@electric-sql/pglite";
 
+import { readCatalog } from "./price-catalog";
+
 type PrivateDrfHandlerOptions = {
   workloadCredential: string;
   database: PGlite;
@@ -250,7 +252,8 @@ export function createPrivateDrfHandler({
     const url = new URL(request.url);
     if (
       request.method !== "POST" ||
-      (url.pathname !== "/private/v1/customer-identity/verify-contact" &&
+      (url.pathname !== "/private/v1/catalog/prices" &&
+        url.pathname !== "/private/v1/customer-identity/verify-contact" &&
         url.pathname !== "/private/v1/customer-identity/authorize" &&
         url.pathname !== "/private/v1/customer-identity/approve-transfer" &&
         url.pathname !== "/private/v1/customer-identity/open-commerce-attempt" &&
@@ -259,6 +262,24 @@ export function createPrivateDrfHandler({
         url.pathname !== "/private/v1/customer-identity/pre-checkout-eligibility")
     ) {
       return new Response(null, { status: 404 });
+    }
+
+    if (url.pathname === "/private/v1/catalog/prices") {
+      let body: VerifyContactBody;
+      try {
+        body = (await request.json()) as VerifyContactBody;
+      } catch {
+        return Response.json({ outcome: "invalid_request" }, { status: 422 });
+      }
+      if (body.action !== "read-prices") {
+        return Response.json({ outcome: "invalid_request" }, { status: 422 });
+      }
+      try {
+        const services = await readCatalog(database);
+        return Response.json({ outcome: "prices_read", services }, { status: 200 });
+      } catch {
+        return Response.json({ outcome: "dependency_unavailable" }, { status: 503 });
+      }
     }
 
     if (url.pathname === "/private/v1/customer-identity/authorize") {

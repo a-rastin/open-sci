@@ -1,6 +1,8 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import type { PGlite } from "@electric-sql/pglite";
 
+import { ensurePriceCatalog, readCatalog } from "./price-catalog";
+
 type ManagerAccount = {
   name: string;
   password: string;
@@ -162,6 +164,115 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
     }
     if (session) {
       session.lastActivityAt = currentTime;
+    }
+
+    if (database) {
+      if (request.method === "GET") {
+        return Response.json(await readCatalog(database));
+      }
+
+      if (request.method !== "POST") {
+        return new Response(null, { status: 404 });
+      }
+
+      const csrfCookie = readCookie(request, "manager_csrf");
+      const csrfHeader = request.headers.get("x-csrf-token");
+      if (!csrfCookie || !csrfHeader || !safeEqual(csrfCookie, csrfHeader)) {
+        return new Response(null, { status: 403 });
+      }
+
+      if (!manager.permissions?.includes("prices")) {
+        return new Response(null, { status: 403 });
+      }
+
+      let form: FormData;
+      try {
+        form = await request.formData();
+      } catch {
+        return new Response(null, { status: 400 });
+      }
+
+      const parseInteger = (raw: FormDataEntryValue | null): number | null => {
+        const text = typeof raw === "string" ? raw : "";
+        if (!/^-?\d+$/.test(text)) {
+          return null;
+        }
+        const value = Number(text);
+        return Number.isSafeInteger(value) ? value : null;
+      };
+
+      const service = String(form.get("service") ?? "");
+      const degree = String(form.get("degree") ?? "");
+      const basePrice = parseInteger(form.get("basePrice"));
+      const standardDays = parseInteger(form.get("standardDays"));
+      const rushDays = parseInteger(form.get("rushDays"));
+      const rushSurcharge = parseInteger(form.get("rushSurcharge"));
+      const version = parseInteger(form.get("version"));
+      const maxInvoiceableStars = 1_000_000;
+
+      if (
+        !service ||
+        !degree ||
+        basePrice === null ||
+        standardDays === null ||
+        rushDays === null ||
+        rushSurcharge === null ||
+        version === null ||
+        basePrice < 2 ||
+        basePrice > maxInvoiceableStars ||
+        basePrice + rushSurcharge > maxInvoiceableStars ||
+        standardDays <= 0 ||
+        rushDays <= 0 ||
+        rushDays >= standardDays ||
+        rushSurcharge <= 0
+      ) {
+        return new Response(null, { status: 422 });
+      }
+
+      try {
+        await ensurePriceCatalog(database);
+        const status = await database.transaction(async (tx) => {
+          const services = await tx.query<{ version: number }>(
+            "select version from catalog_services where service = $1",
+            [service],
+          );
+          if (services.rows.length === 0) {
+            return 404;
+          }
+          if (Number(services.rows[0].version) !== version) {
+            return 409;
+          }
+          const degreeRow = await tx.query(
+            "select 1 from catalog_prices where service = $1 and degree = $2",
+            [service, degree],
+          );
+          if (degreeRow.rows.length === 0) {
+            return 404;
+          }
+          await tx.query(
+            "update catalog_services set standard_days = $2, rush_days = $3, rush_surcharge = $4, version = version + 1 where service = $1",
+            [service, standardDays, rushDays, rushSurcharge],
+          );
+          await tx.query(
+            "update catalog_prices set base_price = $3 where service = $1 and degree = $2",
+            [service, degree, basePrice],
+          );
+          await tx.query(
+            "insert into audit_entries (manager, role, target, reason, created_at) values ($1, $2, $3, $4, $5)",
+            [
+              manager.name,
+              "prices",
+              `${service}:${degree}`,
+              `standardDays=${standardDays}; rushDays=${rushDays}; rushSurcharge=${rushSurcharge}; basePrice=${basePrice}`,
+              now(),
+            ],
+          );
+          return 204;
+        });
+        return new Response(null, { status });
+      } catch {
+        return new Response(null, { status: 503 });
+      }
     }
 
     if (request.method === "GET") {

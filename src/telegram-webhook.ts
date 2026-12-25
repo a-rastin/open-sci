@@ -1,3 +1,5 @@
+import { DEGREE_LABELS, SERVICE_LABELS, type CatalogService } from "./price-catalog";
+
 export type TelegramWebhookOptions = {
   webhookSecret: string;
   botToken?: string;
@@ -20,6 +22,31 @@ async function callTelegram(
   });
   return (await response.json()) as { ok: boolean; result?: unknown };
 }
+
+const formatPrices = (services: CatalogService[]): string => {
+  const lines = ["قیمت خدمات:"];
+  for (const service of services) {
+    lines.push("");
+    lines.push(SERVICE_LABELS[service.service] ?? service.service);
+    if (service.base_prices.length === 1 && service.base_prices[0].degree === "all") {
+      const basePrice = service.base_prices[0].base_price;
+      lines.push(`استاندارد: ${basePrice} (${service.standard_days} روز)`);
+      lines.push(
+        `عجله دارم: ${basePrice + service.rush_surcharge} (${service.rush_days} روز)`,
+      );
+    } else {
+      lines.push(`استاندارد: ${service.standard_days} روز`);
+      lines.push(`عجله دارم: ${service.rush_days} روز`);
+      for (const entry of service.base_prices) {
+        const label = DEGREE_LABELS[entry.degree] ?? entry.degree;
+        lines.push(
+          `${label}: استاندارد ${entry.base_price} / عجله دارم ${entry.base_price + service.rush_surcharge}`,
+        );
+      }
+    }
+  }
+  return lines.join("\n");
+};
 
 export function createTelegramWebhookHandler({
   webhookSecret,
@@ -235,7 +262,37 @@ export function createTelegramWebhookHandler({
         text: "برای دسترسی به این بخش، لطفاً شماره تماس خود را از طریق دکمه اشتراک تماس در ربات تأیید کنید.",
       });
 
-    const sendDestination = async (chatId: number, destination: string) => {
+    const sendDestination = async (chatId: number, destination: string, actorId: number) => {
+      if (destination === "prices") {
+        let text = "قیمت‌ها";
+        if (privateDrfBaseUrl && workloadCredential) {
+          try {
+            const response = await fetch(`${privateDrfBaseUrl}/private/v1/catalog/prices`, {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                Authorization: `Bearer ${workloadCredential}`,
+              },
+              body: JSON.stringify({
+                action: "read-prices",
+                actor: { telegram_id: actorId },
+                chat: { id: chatId, type: "private" },
+              }),
+            });
+            const body = (await response.json().catch(() => null)) as {
+              outcome?: string;
+              services?: CatalogService[];
+            } | null;
+            if (response.ok && body?.outcome === "prices_read" && body.services) {
+              text = formatPrices(body.services);
+            }
+          } catch {
+            // Keep the safe generic response.
+          }
+        }
+        await callTelegram(botToken, "sendMessage", { chat_id: chatId, text });
+        return;
+      }
       if (destination === "shop") {
         await callTelegram(botToken, "sendMessage", {
           chat_id: chatId,
@@ -387,7 +444,7 @@ export function createTelegramWebhookHandler({
             ) {
               await sendVerificationInstructions(message.chat.id);
             } else {
-              await sendDestination(message.chat.id, destination);
+              await sendDestination(message.chat.id, destination, message.from.id);
             }
           }
         } else {
@@ -417,7 +474,7 @@ export function createTelegramWebhookHandler({
           ) {
             await sendVerificationInstructions(callbackQuery.message.chat.id);
           } else {
-            await sendDestination(callbackQuery.message.chat.id, destination);
+            await sendDestination(callbackQuery.message.chat.id, destination, callbackQuery.from.id);
           }
         } else {
           await sendJoinInstructions(callbackQuery.message.chat.id);
