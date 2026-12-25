@@ -39,7 +39,7 @@ export function createTelegramWebhookHandler({
     const message = update.message;
 
     if (message?.chat?.type === "private" && message.chat) {
-      if (message.text === "/support") {
+      if (message.text === "/support" || message.text === "/paysupport") {
         await callTelegram(botToken, "sendMessage", {
           chat_id: message.chat.id,
           text: "کاربر گرامی، برای ارتباط با پشتیبانی با آی‌دی زیر در تماس باشید: @open_science_admin",
