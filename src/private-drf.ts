@@ -759,6 +759,10 @@ export function createPrivateDrfHandler({
                 await release();
                 return { status: 404, outcome: "not_found" };
               }
+              if (now().getTime() >= new Date(row.expires_at).getTime()) {
+                await release();
+                return { status: 409, outcome: "draft_expired" };
+              }
               if (Number(row.version) !== version) {
                 await release();
                 return { status: 409, outcome: "stale_version" };
@@ -861,6 +865,9 @@ export function createPrivateDrfHandler({
               { outcome: "stale_offer", draft: result.draft },
               { status: 409 },
             );
+          }
+          if (result.outcome === "draft_expired") {
+            return Response.json({ outcome: "draft_expired" }, { status: 409 });
           }
           if (result.status === 403) {
             return Response.json({ outcome: "forbidden" }, { status: 403 });
