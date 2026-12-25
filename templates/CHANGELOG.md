@@ -12,6 +12,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) · Versioning: 
 ## [Unreleased]
 
 ### Added
+- **[shop-routing]** Persian shop command and menu routing with per-action channel membership rechecks, active-association gating for Customer-specific destinations, fail-closed private DRF authorization, and archive-retention terms without archive references. (`src/telegram-webhook.ts`, `createTelegramWebhookHandler`)
 - **[manager-auth]** Password+TOTP Manager sign-in with secure cookies, permissions, CSRF, 30-minute idle/8-hour absolute session expiry, sign-in rate limiting, operator-assisted MFA recovery, offboarding session revocation, and file access scoped to owning Order/Revision Request routes. (`src/manager-dashboard.ts`, `createManagerDashboard`, `offboardManager`, `recoverManagerMfa`)
 - **[shop-entry]** Public Telegram webhook with secret validation, membership-gated Persian shop menu, membership-independent Support commands, and fail-closed membership checks. (`src/telegram-webhook.ts`, `createTelegramWebhookHandler`)
 - **[customer-verification]** Private-chat own-contact verification via workload-authenticated private DRF with E.164 normalization, PostgreSQL uniqueness/active-association constraints, durable update/action idempotency, per-actor ingress limits, and public ingress exposing only webhook and Manager routes. (`src/private-drf.ts`, `createPrivateDrfHandler`; `src/public-ingress.ts`, `createPublicIngress`; `src/telegram-webhook.ts`, `createTelegramWebhookHandler`)
