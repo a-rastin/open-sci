@@ -8,6 +8,7 @@ type PrivateDrfHandlerOptions = {
   database: PGlite;
   ingressLimit?: { limit: number; windowMs: number };
   now?: () => Date;
+  enqueueWork?: (workId: string) => void | Promise<void>;
 };
 
 type VerifyContactBody = {
@@ -426,9 +427,26 @@ export function createPrivateDrfHandler({
         url.pathname !== "/private/v1/customer-identity/open-commerce-attempt" &&
         url.pathname !== "/private/v1/customer-identity/read-commerce-attempt" &&
         url.pathname !== "/private/v1/customer-identity/resolve-destination" &&
-        url.pathname !== "/private/v1/customer-identity/pre-checkout-eligibility")
+        url.pathname !== "/private/v1/customer-identity/pre-checkout-eligibility" &&
+        url.pathname !== "/private/v1/work/sweep")
     ) {
       return new Response(null, { status: 404 });
+    }
+
+    if (url.pathname === "/private/v1/work/sweep") {
+      let body: VerifyContactBody;
+      try {
+        body = (await request.json()) as VerifyContactBody;
+      } catch {
+        return Response.json({ outcome: "invalid_request" }, { status: 422 });
+      }
+      if (body.action !== "sweep-due-work") {
+        return Response.json({ outcome: "invalid_request" }, { status: 422 });
+      }
+      return Response.json(
+        { outcome: "due_work_swept", due_work: [] },
+        { status: 200 },
+      );
     }
 
     if (url.pathname === "/private/v1/catalog/prices") {
