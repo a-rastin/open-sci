@@ -283,6 +283,7 @@ const SCHEMA = `
   alter table order_drafts add column if not exists answers jsonb not null default '{}'::jsonb;
   alter table order_drafts add column if not exists offer jsonb;
   alter table order_drafts add column if not exists quote jsonb;
+  create unique index if not exists order_drafts_customer_unique on order_drafts(customer_id);
   create table if not exists commerce_attempts (
     id text primary key,
     customer_id text not null references customers(id),
@@ -1130,8 +1131,18 @@ export function createPrivateDrfHandler({
             return { status: 403, outcome: "forbidden" };
           }
           const customerId = association.rows[0].customer_id;
-          await tx.query("delete from order_drafts where customer_id = $1", [customerId]);
           const startedAt = now();
+          const existingLive = await tx.query(
+            "select 1 from order_drafts where customer_id = $1 and expires_at > $2",
+            [customerId, startedAt],
+          );
+          if (existingLive.rows.length > 0) {
+            await tx.query("delete from idempotency_keys where idempotency_key = $1", [
+              idempotencyKey,
+            ]);
+            return { status: 409, outcome: "conflict" };
+          }
+          await tx.query("delete from order_drafts where customer_id = $1", [customerId]);
           const expiresAt = new Date(startedAt.getTime() + 60 * 60 * 1000);
           const draft = await tx.query<OrderDraftRow>(
             "insert into order_drafts (id, customer_id, service, version, step, started_at, expires_at) values ($1, $2, $3, 1, 'university', $4, $5) returning id, customer_id, service, version, step, started_at, expires_at, answers, offer, quote",
@@ -1154,7 +1165,10 @@ export function createPrivateDrfHandler({
           return Response.json({ outcome: "forbidden" }, { status: 403 });
         }
         return Response.json({ outcome: "conflict" }, { status: 409 });
-      } catch {
+      } catch (error) {
+        if ((error as { code?: string }).code === "23505") {
+          return Response.json({ outcome: "conflict" }, { status: 409 });
+        }
         return Response.json({ outcome: "dependency_unavailable" }, { status: 503 });
       }
     }
