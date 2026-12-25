@@ -62,11 +62,11 @@ const safeEqual = (left: string, right: string): boolean => {
   return timingSafeEqual(leftDigest, rightDigest);
 };
 
-const readSessionToken = (request: Request): string | null => {
+const readCookie = (request: Request, name: string): string | null => {
   const cookie = request.headers.get("cookie") ?? "";
   for (const part of cookie.split(";")) {
     const [key, ...rest] = part.trim().split("=");
-    if (key === "manager_session") {
+    if (key === name) {
       return rest.join("=") || null;
     }
   }
@@ -99,17 +99,16 @@ export const createManagerDashboard = ({ managers, prices = [], now }: ManagerDa
     }
 
     const token = randomBytes(32).toString("base64url");
+    const csrfToken = randomBytes(32).toString("base64url");
     sessions.set(token, manager.name);
-    return new Response(null, {
-      status: 204,
-      headers: {
-        "set-cookie": `manager_session=${token}; Path=/; HttpOnly; Secure; SameSite=Lax`,
-      },
-    });
+    const headers = new Headers();
+    headers.append("set-cookie", `manager_session=${token}; Path=/; HttpOnly; Secure; SameSite=Lax`);
+    headers.append("set-cookie", `manager_csrf=${csrfToken}; Path=/; Secure; SameSite=Lax`);
+    return new Response(null, { status: 204, headers });
   };
 
   const handlePrices = async (request: Request): Promise<Response> => {
-    const token = readSessionToken(request);
+    const token = readCookie(request, "manager_session");
     const sessionName = token ? sessions.get(token) : undefined;
     const manager = sessionName ? managers.find((candidate) => candidate.name === sessionName) : undefined;
     if (!manager) {
@@ -122,6 +121,12 @@ export const createManagerDashboard = ({ managers, prices = [], now }: ManagerDa
 
     if (request.method !== "POST") {
       return new Response(null, { status: 404 });
+    }
+
+    const csrfCookie = readCookie(request, "manager_csrf");
+    const csrfHeader = request.headers.get("x-csrf-token");
+    if (!csrfCookie || !csrfHeader || !safeEqual(csrfCookie, csrfHeader)) {
+      return new Response(null, { status: 403 });
     }
 
     if (!manager.permissions?.includes("prices")) {

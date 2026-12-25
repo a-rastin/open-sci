@@ -35,16 +35,20 @@ test("Manager action requires its operation permission and leaves Base Prices un
       }),
     );
     expect(response.status).toBe(204);
-    return (response.headers.get("set-cookie") ?? "").split(";")[0];
+    const cookies = response.headers.getSetCookie().map((cookie) => cookie.split(";")[0]);
+    const sessionCookie = cookies.find((cookie) => cookie.startsWith("manager_session=")) ?? "";
+    const csrfCookie = cookies.find((cookie) => cookie.startsWith("manager_csrf=")) ?? "";
+    const csrfToken = csrfCookie.slice("manager_csrf=".length);
+    return { cookie: `${sessionCookie}; ${csrfCookie}`, csrfToken };
   };
 
-  const setBasePrice = (cookie: string | null, basePrice: string) =>
+  const setBasePrice = (session: { cookie: string; csrfToken: string } | null, basePrice: string) =>
     handleDashboardRequest(
       new Request("https://shop.example/managers/prices", {
         method: "POST",
         headers: {
           "Content-Type": "application/x-www-form-urlencoded",
-          ...(cookie ? { Cookie: cookie } : {}),
+          ...(session ? { Cookie: session.cookie, "X-CSRF-Token": session.csrfToken } : {}),
         },
         body: new URLSearchParams({
           service: "thesis-proposal-writing",
@@ -54,10 +58,10 @@ test("Manager action requires its operation permission and leaves Base Prices un
       }),
     );
 
-  const readPrices = (cookie: string) =>
+  const readPrices = (session: { cookie: string }) =>
     handleDashboardRequest(
       new Request("https://shop.example/managers/prices", {
-        headers: { Cookie: cookie },
+        headers: { Cookie: session.cookie },
       }),
     );
 
