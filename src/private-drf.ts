@@ -334,6 +334,16 @@ export function createPrivateDrfHandler({
             ]);
             return { status: 404, outcome: "not_found", customerId: null };
           }
+          const linkedElsewhere = await tx.query(
+            "select 1 from customer_associations where telegram_id = $1 and active = true and customer_id <> $2",
+            [pending.rows[0].new_telegram_id, customerId],
+          );
+          if (linkedElsewhere.rows.length > 0) {
+            await tx.query("delete from idempotency_keys where idempotency_key = $1", [
+              idempotencyKey,
+            ]);
+            return conflictResult;
+          }
           await tx.query(
             "update customer_associations set active = false where telegram_id = $1",
             [actorId],
