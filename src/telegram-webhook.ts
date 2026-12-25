@@ -417,10 +417,10 @@ export function createTelegramWebhookHandler({
       }
       const rows: Array<Array<{ text: string; callback_data: string }>> = [];
       prompt.options?.forEach((label, index) => {
-        rows.push([{ text: label, callback_data: `intake:option:${index}` }]);
+        rows.push([{ text: label, callback_data: `intake:option:${step}:${index}` }]);
       });
       if (prompt.skipLabel) {
-        rows.push([{ text: prompt.skipLabel, callback_data: "intake:skip" }]);
+        rows.push([{ text: prompt.skipLabel, callback_data: `intake:skip:${step}` }]);
       }
       await callTelegram(botToken, "sendMessage", {
         chat_id: chatId,
@@ -794,7 +794,10 @@ export function createTelegramWebhookHandler({
         ) {
           const draft = await readActiveDraft(chatId, actorId);
           if (draft) {
-            if (callbackQuery.data === "intake:skip") {
+            if (
+              callbackQuery.data === "intake:skip" ||
+              callbackQuery.data === `intake:skip:${draft.step}`
+            ) {
               await sendIntakeAnswer({
                 updateId: update.update_id,
                 chatId,
@@ -802,8 +805,10 @@ export function createTelegramWebhookHandler({
                 draft,
                 skip: true,
               });
-            } else if (callbackQuery.data.startsWith("intake:option:")) {
-              const index = Number(callbackQuery.data.slice("intake:option:".length));
+            } else if (callbackQuery.data.startsWith(`intake:option:${draft.step}:`)) {
+              const index = Number(
+                callbackQuery.data.slice(`intake:option:${draft.step}:`.length),
+              );
               const options =
                 draft.step === "degree"
                   ? Object.keys(DEGREE_LABELS)
