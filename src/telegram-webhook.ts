@@ -54,11 +54,85 @@ export function createTelegramWebhookHandler({
       };
       callback_query?: {
         data?: string;
+        from?: { id: number };
         message?: { chat?: { id: number; type?: string } };
       };
     };
     const message = update.message;
     const callbackQuery = update.callback_query;
+
+    const isMemberOfPublicChannel = async (userId: number): Promise<boolean> => {
+      let isMember = false;
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 15_000);
+      try {
+        const membership = await callTelegram(
+          botToken,
+          "getChatMember",
+          {
+            chat_id: publicChannelId,
+            user_id: userId,
+          },
+          controller.signal,
+        );
+        const result = membership.result as
+          | { status?: string; is_member?: boolean }
+          | undefined;
+        isMember =
+          membership.ok === true &&
+          (["member", "administrator", "creator"].includes(result?.status ?? "") ||
+            (result?.status === "restricted" && result.is_member === true));
+      } catch {
+        isMember = false;
+      } finally {
+        clearTimeout(timeout);
+      }
+      return isMember;
+    };
+
+    const sendJoinInstructions = (chatId: number) =>
+      callTelegram(botToken, "sendMessage", {
+        chat_id: chatId,
+        text: "برای استفاده از ربات، ابتدا عضو کانال عمومی ما شوید و سپس دوباره /start را بزنید.",
+      });
+
+    const sendDestination = async (chatId: number, destination: string) => {
+      if (destination === "shop") {
+        await callTelegram(botToken, "sendMessage", {
+          chat_id: chatId,
+          text: "منوی فروشگاه",
+          reply_markup: {
+            inline_keyboard: [
+              [
+                { text: "🛒 فروشگاه", callback_data: "shop" },
+                { text: "📦 سفارش‌های من", callback_data: "orders" },
+              ],
+              [
+                { text: "💰 کیف پول", callback_data: "wallet" },
+                { text: "🎟 کد دعوت", callback_data: "referral" },
+              ],
+              [
+                { text: "🏷 قیمت‌ها", callback_data: "prices" },
+                { text: "💬 پشتیبانی", callback_data: "support" },
+              ],
+            ],
+          },
+        });
+        return;
+      }
+      const texts: Record<string, string> = {
+        orders: "سفارش‌های من",
+        wallet: "کیف پول",
+        prices: "قیمت‌ها",
+        referral: "کد دعوت",
+        terms:
+          "اسناد تأییدشده شما تا زمانی که فروشگاه فعال است در آرشیو خصوصی نگهداری می‌شوند.",
+      };
+      const text = texts[destination];
+      if (text) {
+        await callTelegram(botToken, "sendMessage", { chat_id: chatId, text });
+      }
+    };
 
     if (
       callbackQuery?.data === "support" &&
@@ -154,60 +228,44 @@ export function createTelegramWebhookHandler({
     ) {
       const command = message.text.split(/\s+/)[0];
       if (command !== "/support" && command !== "/paysupport") {
-        let isMember = false;
-        const controller = new AbortController();
-        const timeout = setTimeout(() => controller.abort(), 15_000);
-        try {
-          const membership = await callTelegram(
-            botToken,
-            "getChatMember",
-            {
-              chat_id: publicChannelId,
-              user_id: message.from.id,
-            },
-            controller.signal,
-          );
-          const result = membership.result as
-            | { status?: string; is_member?: boolean }
-            | undefined;
-          isMember =
-            membership.ok === true &&
-            (["member", "administrator", "creator"].includes(result?.status ?? "") ||
-              (result?.status === "restricted" && result.is_member === true));
-        } catch {
-          isMember = false;
-        } finally {
-          clearTimeout(timeout);
-        }
-
+        const isMember = await isMemberOfPublicChannel(message.from.id);
         if (isMember) {
-          if (command === "/start" || command === "/purchase") {
-            await callTelegram(botToken, "sendMessage", {
-              chat_id: message.chat.id,
-              text: "منوی فروشگاه",
-              reply_markup: {
-                inline_keyboard: [
-                  [
-                    { text: "🛒 فروشگاه", callback_data: "shop" },
-                    { text: "📦 سفارش‌های من", callback_data: "orders" },
-                  ],
-                  [
-                    { text: "💰 کیف پول", callback_data: "wallet" },
-                    { text: "🎟 کد دعوت", callback_data: "referral" },
-                  ],
-                  [
-                    { text: "🏷 قیمت‌ها", callback_data: "prices" },
-                    { text: "💬 پشتیبانی", callback_data: "support" },
-                  ],
-                ],
-              },
-            });
+          const destinations: Record<string, string> = {
+            "/start": "shop",
+            "/purchase": "shop",
+            "/subscriptions": "orders",
+            "/wallet": "wallet",
+            "/price": "prices",
+            "/terms": "terms",
+          };
+          const destination = destinations[command];
+          if (destination) {
+            await sendDestination(message.chat.id, destination);
           }
         } else {
-          await callTelegram(botToken, "sendMessage", {
-            chat_id: message.chat.id,
-            text: "برای استفاده از ربات، ابتدا عضو کانال عمومی ما شوید و سپس دوباره /start را بزنید.",
-          });
+          await sendJoinInstructions(message.chat.id);
+        }
+      }
+    }
+
+    if (
+      callbackQuery?.message?.chat?.type === "private" &&
+      callbackQuery.from &&
+      callbackQuery.message.chat
+    ) {
+      const destinations: Record<string, string> = {
+        shop: "shop",
+        orders: "orders",
+        wallet: "wallet",
+        prices: "prices",
+        referral: "referral",
+      };
+      const destination = destinations[callbackQuery.data ?? ""];
+      if (destination) {
+        if (await isMemberOfPublicChannel(callbackQuery.from.id)) {
+          await sendDestination(callbackQuery.message.chat.id, destination);
+        } else {
+          await sendJoinInstructions(callbackQuery.message.chat.id);
         }
       }
     }
