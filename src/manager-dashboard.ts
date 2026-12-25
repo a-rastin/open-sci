@@ -78,6 +78,7 @@ const ABSOLUTE_TIMEOUT_MS = 8 * 60 * 60_000;
 
 export const createManagerDashboard = ({ managers, prices = [], now }: ManagerDashboardOptions) => {
   const sessions = new Map<string, { name: string; signedInAt: number; lastActivityAt: number }>();
+  const offboarded = new Set<string>();
   const priceEntries = prices.map((entry) => ({ ...entry }));
 
   const signIn = async (request: Request): Promise<Response> => {
@@ -97,7 +98,7 @@ export const createManagerDashboard = ({ managers, prices = [], now }: ManagerDa
     const passwordMatches = manager ? safeEqual(password, manager.password) : false;
     const totpMatches = manager ? safeEqual(totp, generateTotp(manager.totpSecret, now().getTime())) : false;
 
-    if (!manager || !passwordMatches || !totpMatches) {
+    if (!manager || offboarded.has(manager.name) || !passwordMatches || !totpMatches) {
       return new Response(null, { status: 401 });
     }
 
@@ -173,7 +174,7 @@ export const createManagerDashboard = ({ managers, prices = [], now }: ManagerDa
     return new Response(null, { status: 204 });
   };
 
-  return async (request: Request): Promise<Response> => {
+  const handleDashboardRequest = async (request: Request): Promise<Response> => {
     const url = new URL(request.url);
 
     if (request.method === "POST" && url.pathname === "/managers/sign-in") {
@@ -186,4 +187,15 @@ export const createManagerDashboard = ({ managers, prices = [], now }: ManagerDa
 
     return new Response(null, { status: 404 });
   };
+
+  const offboardManager = (name: string): void => {
+    offboarded.add(name);
+    for (const [token, session] of sessions) {
+      if (session.name === name) {
+        sessions.delete(token);
+      }
+    }
+  };
+
+  return Object.assign(handleDashboardRequest, { offboardManager });
 };
