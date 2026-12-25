@@ -1487,6 +1487,7 @@ export function createPrivateDrfHandler({
                   staged_id: staged.id,
                   content_type: staged.contentType,
                   byte_length: staged.byteLength,
+                  ...(value && value.trim().length > 0 ? { text: value } : {}),
                 };
               } else {
                 const check = validateAnswer(field, value ?? "", skip);
