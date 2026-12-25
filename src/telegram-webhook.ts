@@ -342,6 +342,45 @@ export function createTelegramWebhookHandler({
       }
     };
 
+    type OfferAlternative = { total?: number; delivery_days?: number };
+    type PriceOffer = {
+      alternatives?: {
+        standard?: OfferAlternative;
+        rush?: OfferAlternative;
+      };
+    };
+
+    const sendOfferPresentation = async (
+      chatId: number,
+      draftId: string,
+      draftVersion: number,
+      offer: PriceOffer,
+    ) => {
+      const standard = offer.alternatives?.standard;
+      const rush = offer.alternatives?.rush;
+      if (!standard || !rush) {
+        return;
+      }
+      const text = [
+        "پیشنهاد قیمت برای شما آماده است.",
+        "",
+        `استاندارد: ${standard.total} (${standard.delivery_days} روز)`,
+        `عجله دارم: ${rush.total} (${rush.delivery_days} روز)`,
+      ].join("\n");
+      await callTelegram(botToken, "sendMessage", {
+        chat_id: chatId,
+        text,
+        reply_markup: {
+          inline_keyboard: [
+            [
+              { text: "استاندارد", callback_data: `offer:${draftId}:${draftVersion}:standard` },
+              { text: "عجله دارم", callback_data: `offer:${draftId}:${draftVersion}:rush` },
+            ],
+          ],
+        },
+      });
+    };
+
     const intakePrompt = async (chatId: number, step: string) => {
       const prompts: Record<
         string,
@@ -450,10 +489,29 @@ export function createTelegramWebhookHandler({
         });
         const body = (await response.json().catch(() => null)) as {
           outcome?: string;
-          draft?: { step?: string };
+          draft?: {
+            id?: string;
+            step?: string;
+            version?: number;
+            offer?: PriceOffer;
+          };
         } | null;
         if (response.ok && body?.outcome === "answer_accepted" && body.draft?.step) {
-          await intakePrompt(options.chatId, body.draft.step);
+          if (
+            body.draft.step === "price_offer" &&
+            body.draft.id &&
+            typeof body.draft.version === "number" &&
+            body.draft.offer
+          ) {
+            await sendOfferPresentation(
+              options.chatId,
+              body.draft.id,
+              body.draft.version,
+              body.draft.offer,
+            );
+          } else {
+            await intakePrompt(options.chatId, body.draft.step);
+          }
         } else {
           await callTelegram(botToken, "sendMessage", {
             chat_id: options.chatId,
@@ -707,6 +765,80 @@ export function createTelegramWebhookHandler({
                 });
               }
             }
+          }
+        }
+        return new Response(null, { status: 200 });
+      }
+      if (callbackQuery.data?.startsWith("offer:")) {
+        if (
+          privateDrfBaseUrl &&
+          workloadCredential &&
+          typeof update.update_id === "number"
+        ) {
+          const parts = callbackQuery.data.split(":");
+          const draftId = parts[1];
+          const version = Number(parts[2]);
+          const option = parts[3];
+          if (
+            draftId &&
+            Number.isSafeInteger(version) &&
+            (option === "standard" || option === "rush")
+          ) {
+            let text =
+              "پیشنهاد قیمت به‌روزرسانی شده است. لطفاً دوباره انتخاب کنید.";
+            try {
+              const response = await fetch(`${privateDrfBaseUrl}/private/v1/intake`, {
+                method: "POST",
+                headers: {
+                  "Content-Type": "application/json",
+                  Authorization: `Bearer ${workloadCredential}`,
+                  "Idempotency-Key": `${update.update_id}:select-offer`,
+                },
+                body: JSON.stringify({
+                  update_id: update.update_id,
+                  action: "select-offer",
+                  actor: { telegram_id: actorId },
+                  chat: { id: chatId, type: "private" },
+                  draft_id: draftId,
+                  version,
+                  option,
+                }),
+              });
+              const body = (await response.json().catch(() => null)) as {
+                outcome?: string;
+                draft?: {
+                  id?: string;
+                  version?: number;
+                  offer?: PriceOffer;
+                };
+                quote?: {
+                  total?: number;
+                  delivery_days?: number;
+                  deposit_amount?: number;
+                  final_payment_amount?: number;
+                };
+              } | null;
+              if (response.ok && body?.outcome === "quote_locked") {
+                text = `انتخاب شما ثبت شد. مبلغ کل: ${body.quote?.total} سکه، پیش‌پرداخت: ${body.quote?.deposit_amount} سکه، پرداخت نهایی: ${body.quote?.final_payment_amount} سکه و زمان تحویل: ${body.quote?.delivery_days} روز.`;
+              } else if (
+                response.status === 409 &&
+                body?.outcome === "stale_offer" &&
+                body.draft?.id &&
+                typeof body.draft.version === "number" &&
+                body.draft.offer
+              ) {
+                await sendOfferPresentation(
+                  chatId,
+                  body.draft.id,
+                  body.draft.version,
+                  body.draft.offer,
+                );
+                return new Response(null, { status: 200 });
+              }
+            } catch {
+              // Keep the fallback Persian response.
+            }
+            await callTelegram(botToken, "sendMessage", { chat_id: chatId, text });
           }
         }
         return new Response(null, { status: 200 });

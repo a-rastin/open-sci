@@ -1,7 +1,7 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import type { PGlite } from "@electric-sql/pglite";
 
-import { DEGREE_LABELS, SERVICE_LABELS, STUDY_TYPES, readCatalog } from "./price-catalog";
+import { DEGREE_LABELS, SERVICE_LABELS, STUDY_TYPES, ensurePriceCatalog, readCatalog } from "./price-catalog";
 
 type PrivateDrfHandlerOptions = {
   workloadCredential: string;
@@ -34,6 +34,7 @@ type VerifyContactBody = {
   field?: unknown;
   value?: unknown;
   skip?: unknown;
+  option?: unknown;
 };
 
 type MutationResult = {
@@ -62,6 +63,15 @@ type OrderDraftRow = {
   started_at: Date | string;
   expires_at: Date | string;
   answers: Record<string, unknown> | string | null;
+  offer?: unknown;
+  quote?: unknown;
+};
+
+const parseJsonValue = (value: unknown): unknown => {
+  if (value === null || value === undefined) {
+    return null;
+  }
+  return typeof value === "string" ? JSON.parse(value) : value;
 };
 
 const draftView = (row: OrderDraftRow) => ({
@@ -76,6 +86,69 @@ const draftView = (row: OrderDraftRow) => ({
     typeof row.answers === "string"
       ? (JSON.parse(row.answers) as Record<string, unknown>)
       : (row.answers ?? {}),
+  offer: parseJsonValue(row.offer),
+  quote: parseJsonValue(row.quote),
+});
+
+type OfferTerms = {
+  standard: { total: number; delivery_days: number };
+  rush: { total: number; delivery_days: number };
+  catalog_version: number;
+  degree: string;
+};
+
+const readOfferTerms = async (
+  tx: Tx,
+  service: string,
+  degree: unknown,
+): Promise<OfferTerms | null> => {
+  if (typeof degree !== "string" || degree.length === 0) {
+    return null;
+  }
+  const serviceRow = await tx.query<{
+    standard_days: number | string;
+    rush_days: number | string;
+    rush_surcharge: number | string;
+    version: number | string;
+  }>(
+    "select standard_days, rush_days, rush_surcharge, version from catalog_services where service = $1",
+    [service],
+  );
+  if (serviceRow.rows.length === 0) {
+    return null;
+  }
+  const priceRow = await tx.query<{ base_price: number | string }>(
+    "select base_price from catalog_prices where service = $1 and degree = $2",
+    [service, degree],
+  );
+  if (priceRow.rows.length === 0) {
+    return null;
+  }
+  const basePrice = Number(priceRow.rows[0].base_price);
+  const row = serviceRow.rows[0];
+  const rushSurcharge = Number(row.rush_surcharge);
+  return {
+    standard: { total: basePrice, delivery_days: Number(row.standard_days) },
+    rush: { total: basePrice + rushSurcharge, delivery_days: Number(row.rush_days) },
+    catalog_version: Number(row.version),
+    degree,
+  };
+};
+
+const offerView = (
+  draftId: string,
+  draftVersion: number,
+  service: string,
+  terms: OfferTerms,
+) => ({
+  draft_id: draftId,
+  draft_version: draftVersion,
+  service,
+  degree: terms.degree,
+  alternatives: {
+    standard: terms.standard,
+    rush: terms.rush,
+  },
 });
 
 const THESIS_PROPOSAL_STEPS = [
@@ -203,9 +276,13 @@ const SCHEMA = `
     started_at timestamptz not null,
     expires_at timestamptz not null,
     answers jsonb not null default '{}'::jsonb,
+    offer jsonb,
+    quote jsonb,
     created_at timestamptz not null default now()
   );
   alter table order_drafts add column if not exists answers jsonb not null default '{}'::jsonb;
+  alter table order_drafts add column if not exists offer jsonb;
+  alter table order_drafts add column if not exists quote jsonb;
   create table if not exists commerce_attempts (
     id text primary key,
     customer_id text not null references customers(id),
@@ -560,7 +637,7 @@ export function createPrivateDrfHandler({
       try {
         await ensureSchema();
         const draft = await database.query<OrderDraftRow>(
-          "select d.id, d.customer_id, d.service, d.version, d.step, d.started_at, d.expires_at, d.answers from order_drafts d join customer_associations ca on ca.customer_id = d.customer_id and ca.telegram_id = $1 and ca.active = true",
+          "select d.id, d.customer_id, d.service, d.version, d.step, d.started_at, d.expires_at, d.answers, d.offer, d.quote from order_drafts d join customer_associations ca on ca.customer_id = d.customer_id and ca.telegram_id = $1 and ca.active = true",
           [actorId],
         );
         if (draft.rows.length === 0) {
@@ -583,6 +660,211 @@ export function createPrivateDrfHandler({
         return Response.json({ outcome: "invalid_request" }, { status: 422 });
       }
       const actorId = body.actor?.telegram_id;
+
+      if (body.action === "select-offer") {
+        const draftId = body.draft_id;
+        const version = body.version;
+        const option = body.option;
+        if (
+          typeof actorId !== "number" ||
+          !Number.isSafeInteger(actorId) ||
+          body.chat?.type !== "private" ||
+          body.chat?.id !== actorId ||
+          typeof body.update_id !== "number" ||
+          !Number.isSafeInteger(body.update_id) ||
+          typeof draftId !== "string" ||
+          draftId.length === 0 ||
+          typeof version !== "number" ||
+          !Number.isSafeInteger(version) ||
+          (option !== "standard" && option !== "rush")
+        ) {
+          return Response.json({ outcome: "invalid_request" }, { status: 422 });
+        }
+        const idempotencyKey = request.headers.get("idempotency-key");
+        const expectedIdempotencyKey = `${body.update_id}:select-offer`;
+        if (!idempotencyKey || idempotencyKey !== expectedIdempotencyKey) {
+          return Response.json({ outcome: "invalid_idempotency_key" }, { status: 422 });
+        }
+        const requestHash = createHash("sha256")
+          .update(
+            JSON.stringify([
+              body.update_id,
+              body.action,
+              actorId,
+              body.chat?.id ?? null,
+              body.chat?.type,
+              draftId,
+              version,
+              option,
+            ]),
+          )
+          .digest("hex");
+        type SelectResult = {
+          status: number;
+          outcome: string;
+          draft?: ReturnType<typeof draftView>;
+          quote?: unknown;
+        };
+        try {
+          await ensureSchema();
+          await ensurePriceCatalog(database);
+          const result = await database.transaction(
+            async (tx): Promise<SelectResult> => {
+              const reserved = await tx.query(
+                "insert into idempotency_keys (idempotency_key, request_hash) values ($1, $2) on conflict (idempotency_key) do nothing returning idempotency_key",
+                [idempotencyKey, requestHash],
+              );
+              if (reserved.rows.length === 0) {
+                const existing = await tx.query<StoredIdempotencyRow>(
+                  "select request_hash, status, outcome, customer_id, approval_token, attempt_id, draft_id from idempotency_keys where idempotency_key = $1",
+                  [idempotencyKey],
+                );
+                const stored = existing.rows[0];
+                if (!stored || !sameRequest(stored, requestHash)) {
+                  return { status: 409, outcome: "conflict" };
+                }
+                const draft = stored.draft_id
+                  ? await tx.query<OrderDraftRow>(
+                      "select id, customer_id, service, version, step, started_at, expires_at, answers, offer, quote from order_drafts where id = $1",
+                      [stored.draft_id],
+                    )
+                  : { rows: [] as OrderDraftRow[] };
+                const view = draft.rows[0] ? draftView(draft.rows[0]) : undefined;
+                return {
+                  status: stored.status ?? 409,
+                  outcome: stored.outcome ?? "conflict",
+                  draft: view,
+                  quote: view?.quote ?? undefined,
+                };
+              }
+              const release = () =>
+                tx.query("delete from idempotency_keys where idempotency_key = $1", [
+                  idempotencyKey,
+                ]);
+              const association = await tx.query<{ customer_id: string }>(
+                "select customer_id from customer_associations where telegram_id = $1 and active = true",
+                [actorId],
+              );
+              if (association.rows.length === 0) {
+                await release();
+                return { status: 403, outcome: "forbidden" };
+              }
+              const customerId = association.rows[0].customer_id;
+              const draft = await tx.query<OrderDraftRow>(
+                "select id, customer_id, service, version, step, started_at, expires_at, answers, offer, quote from order_drafts where id = $1",
+                [draftId],
+              );
+              const row = draft.rows[0];
+              if (!row || row.customer_id !== customerId) {
+                await release();
+                return { status: 404, outcome: "not_found" };
+              }
+              if (Number(row.version) !== version) {
+                await release();
+                return { status: 409, outcome: "stale_version" };
+              }
+              const currentOffer = parseJsonValue(row.offer) as
+                | {
+                    alternatives?: {
+                      standard?: { total?: number; delivery_days?: number };
+                      rush?: { total?: number; delivery_days?: number };
+                    };
+                  }
+                | null;
+              if (row.step !== "price_offer" || !currentOffer?.alternatives) {
+                await release();
+                return { status: 422, outcome: "invalid_offer" };
+              }
+              const answers =
+                typeof row.answers === "string"
+                  ? (JSON.parse(row.answers) as Record<string, unknown>)
+                  : (row.answers ?? {});
+              const terms = await readOfferTerms(tx, row.service, answers.degree);
+              if (!terms) {
+                await release();
+                return { status: 422, outcome: "invalid_offer" };
+              }
+              const displayed = currentOffer.alternatives;
+              const changed =
+                displayed.standard?.total !== terms.standard.total ||
+                displayed.standard?.delivery_days !== terms.standard.delivery_days ||
+                displayed.rush?.total !== terms.rush.total ||
+                displayed.rush?.delivery_days !== terms.rush.delivery_days;
+              if (changed) {
+                const newVersion = Number(row.version) + 1;
+                const refreshed = offerView(draftId, newVersion, row.service, terms);
+                const updated = await tx.query<OrderDraftRow>(
+                  "update order_drafts set version = version + 1, offer = $1::jsonb, quote = null where id = $2 returning id, customer_id, service, version, step, started_at, expires_at, answers, offer, quote",
+                  [JSON.stringify(refreshed), draftId],
+                );
+                await tx.query(
+                  "update idempotency_keys set status = $2, outcome = $3, customer_id = $4, draft_id = $5 where idempotency_key = $1",
+                  [idempotencyKey, 409, "stale_offer", customerId, draftId],
+                );
+                return {
+                  status: 409,
+                  outcome: "stale_offer",
+                  draft: draftView(updated.rows[0]),
+                };
+              }
+              const selected = option === "rush" ? terms.rush : terms.standard;
+              const deposit = Math.floor(selected.total / 2);
+              const quote = {
+                draft_id: draftId,
+                draft_version: Number(row.version),
+                service: row.service,
+                option,
+                total: selected.total,
+                delivery_days: selected.delivery_days,
+                deposit_amount: deposit,
+                final_payment_amount: selected.total - deposit,
+                catalog_version: terms.catalog_version,
+              };
+              const updated = await tx.query<OrderDraftRow>(
+                "update order_drafts set quote = $1::jsonb where id = $2 returning id, customer_id, service, version, step, started_at, expires_at, answers, offer, quote",
+                [JSON.stringify(quote), draftId],
+              );
+              await tx.query(
+                "update idempotency_keys set status = $2, outcome = $3, customer_id = $4, draft_id = $5 where idempotency_key = $1",
+                [idempotencyKey, 200, "quote_locked", customerId, draftId],
+              );
+              return {
+                status: 200,
+                outcome: "quote_locked",
+                draft: draftView(updated.rows[0]),
+                quote,
+              };
+            },
+          );
+          if (result.outcome === "quote_locked") {
+            return Response.json(
+              { outcome: "quote_locked", quote: result.quote },
+              { status: 200 },
+            );
+          }
+          if (result.outcome === "stale_offer") {
+            return Response.json(
+              { outcome: "stale_offer", draft: result.draft },
+              { status: 409 },
+            );
+          }
+          if (result.status === 403) {
+            return Response.json({ outcome: "forbidden" }, { status: 403 });
+          }
+          if (result.status === 404) {
+            return Response.json({ outcome: "not_found" }, { status: 404 });
+          }
+          if (result.outcome === "stale_version") {
+            return Response.json({ outcome: "stale_version" }, { status: 409 });
+          }
+          if (result.outcome === "invalid_offer") {
+            return Response.json({ outcome: "invalid_offer" }, { status: 422 });
+          }
+          return Response.json({ outcome: "conflict" }, { status: 409 });
+        } catch {
+          return Response.json({ outcome: "dependency_unavailable" }, { status: 503 });
+        }
+      }
 
       if (body.action === "answer-intake") {
         const draftId = body.draft_id;
@@ -635,6 +917,7 @@ export function createPrivateDrfHandler({
         };
         try {
           await ensureSchema();
+          await ensurePriceCatalog(database);
           const result = await database.transaction(
             async (tx): Promise<AnswerResult> => {
               const reserved = await tx.query(
@@ -652,7 +935,7 @@ export function createPrivateDrfHandler({
                 }
                 const draft = stored.draft_id
                   ? await tx.query<OrderDraftRow>(
-                      "select id, customer_id, service, version, step, started_at, expires_at, answers from order_drafts where id = $1",
+                      "select id, customer_id, service, version, step, started_at, expires_at, answers, offer, quote from order_drafts where id = $1",
                       [stored.draft_id],
                     )
                   : { rows: [] as OrderDraftRow[] };
@@ -676,7 +959,7 @@ export function createPrivateDrfHandler({
               }
               const customerId = association.rows[0].customer_id;
               const draft = await tx.query<OrderDraftRow>(
-                "select id, customer_id, service, version, step, started_at, expires_at, answers from order_drafts where id = $1",
+                "select id, customer_id, service, version, step, started_at, expires_at, answers, offer, quote from order_drafts where id = $1",
                 [draftId],
               );
               const row = draft.rows[0];
@@ -704,9 +987,21 @@ export function createPrivateDrfHandler({
                   ? (JSON.parse(row.answers) as Record<string, unknown>)
                   : (row.answers ?? {});
               const answers = { ...currentAnswers, [field]: check.stored };
+              const newVersion = Number(row.version) + 1;
+              let offerJson: string | null = null;
+              if (nextStep === "price_offer") {
+                const terms = await readOfferTerms(tx, row.service, answers.degree);
+                if (!terms) {
+                  await release();
+                  return { status: 422, outcome: "invalid_answer" };
+                }
+                offerJson = JSON.stringify(
+                  offerView(draftId, newVersion, row.service, terms),
+                );
+              }
               const updated = await tx.query<OrderDraftRow>(
-                "update order_drafts set answers = $1::jsonb, version = version + 1, step = $2 where id = $3 returning id, customer_id, service, version, step, started_at, expires_at, answers",
-                [JSON.stringify(answers), nextStep, draftId],
+                "update order_drafts set answers = $1::jsonb, version = version + 1, step = $2, offer = coalesce($4::jsonb, offer) where id = $3 returning id, customer_id, service, version, step, started_at, expires_at, answers, offer, quote",
+                [JSON.stringify(answers), nextStep, draftId, offerJson],
               );
               const view = draftView(updated.rows[0]);
               await tx.query(
@@ -793,7 +1088,7 @@ export function createPrivateDrfHandler({
             }
             const draft = stored.draft_id
               ? await tx.query<OrderDraftRow>(
-                  "select id, customer_id, service, version, step, started_at, expires_at, answers from order_drafts where id = $1",
+                  "select id, customer_id, service, version, step, started_at, expires_at, answers, offer, quote from order_drafts where id = $1",
                   [stored.draft_id],
                 )
               : { rows: [] as OrderDraftRow[] };
@@ -818,7 +1113,7 @@ export function createPrivateDrfHandler({
           const startedAt = now();
           const expiresAt = new Date(startedAt.getTime() + 60 * 60 * 1000);
           const draft = await tx.query<OrderDraftRow>(
-            "insert into order_drafts (id, customer_id, service, version, step, started_at, expires_at) values ($1, $2, $3, 1, 'university', $4, $5) returning id, customer_id, service, version, step, started_at, expires_at, answers",
+            "insert into order_drafts (id, customer_id, service, version, step, started_at, expires_at) values ($1, $2, $3, 1, 'university', $4, $5) returning id, customer_id, service, version, step, started_at, expires_at, answers, offer, quote",
             [randomUUID(), customerId, body.service, startedAt, expiresAt],
           );
           const view = draftView(draft.rows[0]);
