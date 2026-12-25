@@ -26,6 +26,7 @@ export function createTelegramWebhookHandler({
 }: TelegramWebhookOptions) {
   return async function handleWebhook(request: Request): Promise<Response> {
     if (
+      !webhookSecret ||
       request.headers.get("X-Telegram-Bot-Api-Secret-Token") !== webhookSecret
     ) {
       return new Response(null, { status: 401 });
