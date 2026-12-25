@@ -12,6 +12,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) · Versioning: 
 ## [Unreleased]
 
 ### Added
+- **[shop-entry]** Public Telegram webhook with secret validation, membership-gated Persian shop menu, membership-independent Support commands, and fail-closed membership checks. (`src/telegram-webhook.ts`, `createTelegramWebhookHandler`)
 - **[scope]** Short description of new capability. (`path/to/file.ext`, `SymbolName`)
 
 ### Changed
