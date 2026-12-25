@@ -235,8 +235,7 @@ export function createTelegramWebhookHandler({
         if (response.ok && body?.outcome === "customer_active") {
           text = "شماره تماس شما با موفقیت تأیید شد.";
         } else if (response.status === 202 && body?.outcome === "transfer_pending") {
-          text =
-            "درخواست انتقال حساب شما در انتظار تأیید حساب فعلی است.";
+          text = "شماره تماس شما با موفقیت تأیید شد.";
         } else if (response.status === 409 && body?.outcome === "conflict") {
           text =
             "امکان تأیید این شماره تماس وجود ندارد. لطفاً با پشتیبانی در تماس باشید.";
