@@ -43,6 +43,14 @@ export function createTelegramWebhookHandler({
         from?: { id: number };
         chat?: { id: number; type?: string };
         contact?: { user_id?: number; phone_number?: string };
+        forward_origin?: unknown;
+        forward_from?: unknown;
+        forward_from_chat?: unknown;
+        forward_from_message_id?: unknown;
+        forward_signature?: unknown;
+        forward_sender_name?: unknown;
+        forward_date?: unknown;
+        is_automatic_forward?: unknown;
       };
       callback_query?: {
         data?: string;
@@ -96,6 +104,16 @@ export function createTelegramWebhookHandler({
                 user_id: message.contact.user_id,
                 phone_number: message.contact.phone_number,
               },
+              ...(message.forward_origin !== undefined ||
+              message.forward_from !== undefined ||
+              message.forward_from_chat !== undefined ||
+              message.forward_from_message_id !== undefined ||
+              message.forward_signature !== undefined ||
+              message.forward_sender_name !== undefined ||
+              message.forward_date !== undefined ||
+              message.is_automatic_forward !== undefined
+                ? { forwarded: true }
+                : {}),
             }),
           },
         );
