@@ -4,6 +4,8 @@ import type { PGlite } from "@electric-sql/pglite";
 type PrivateDrfHandlerOptions = {
   workloadCredential: string;
   database: PGlite;
+  ingressLimit?: { limit: number; windowMs: number };
+  now?: () => Date;
 };
 
 type VerifyContactBody = {
@@ -93,8 +95,14 @@ const conflictResult: MutationResult = {
   customerId: null,
 };
 
-export function createPrivateDrfHandler({ workloadCredential, database }: PrivateDrfHandlerOptions) {
+export function createPrivateDrfHandler({
+  workloadCredential,
+  database,
+  ingressLimit,
+  now = () => new Date(),
+}: PrivateDrfHandlerOptions) {
   let schemaReady: Promise<unknown> | undefined;
+  const windows = new Map<number, { start: number; count: number }>();
   const ensureSchema = () => (schemaReady ??= database.exec(SCHEMA));
 
   const sameRequest = (stored: StoredIdempotencyRow, hash: string) =>
@@ -202,6 +210,18 @@ export function createPrivateDrfHandler({ workloadCredential, database }: Privat
         : null;
     if (!idempotencyKey || !expectedIdempotencyKey || idempotencyKey !== expectedIdempotencyKey) {
       return Response.json({ outcome: "invalid_idempotency_key" }, { status: 422 });
+    }
+
+    if (ingressLimit) {
+      const current = now().getTime();
+      const window = windows.get(actorId);
+      if (!window || current - window.start >= ingressLimit.windowMs) {
+        windows.set(actorId, { start: current, count: 1 });
+      } else if (window.count >= ingressLimit.limit) {
+        return Response.json({ outcome: "rate_limited" }, { status: 429 });
+      } else {
+        window.count += 1;
+      }
     }
 
     await ensureSchema();
