@@ -51,6 +51,8 @@ export function createTelegramWebhookHandler({
         forward_sender_name?: unknown;
         forward_date?: unknown;
         is_automatic_forward?: unknown;
+        successful_payment?: Record<string, unknown>;
+        refunded_payment?: Record<string, unknown>;
       };
       callback_query?: {
         data?: string;
@@ -60,6 +62,37 @@ export function createTelegramWebhookHandler({
     };
     const message = update.message;
     const callbackQuery = update.callback_query;
+
+    const payment = message?.successful_payment ?? message?.refunded_payment;
+    if (
+      payment &&
+      message?.chat?.type === "private" &&
+      message.from &&
+      typeof update.update_id === "number" &&
+      privateDrfBaseUrl &&
+      workloadCredential
+    ) {
+      const kind = message.successful_payment
+        ? "successful_payment"
+        : "refunded_payment";
+      await fetch(`${privateDrfBaseUrl}/private/v1/payments/events`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${workloadCredential}`,
+          "Idempotency-Key": `${update.update_id}:${kind}`,
+        },
+        body: JSON.stringify({
+          update_id: update.update_id,
+          action: "ingest-payment-event",
+          kind,
+          actor: { telegram_id: message.from.id },
+          chat: { id: message.chat.id, type: message.chat.type },
+          payment,
+        }),
+      });
+      return new Response(null, { status: 200 });
+    }
 
     const isMemberOfPublicChannel = async (userId: number): Promise<boolean> => {
       let isMember = false;
