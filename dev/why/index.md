@@ -59,12 +59,15 @@ name: index
 
 ## M
 
+- [Manager recovery](manager-recovery.md) — fresh TOTP, shared transfer guards, and redacted recovery audit
+
 ## N
 
 ## O
 
 ## P
 
+- [Paid outcomes](paid-outcomes.md) — fail-closed pre-checkout eligibility and membership-independent payment event ingestion
 - [Private ingress](private-ingress.md) — workload-credential isolation, per-actor limits, and fail-closed outcomes
 
 ## Q
