@@ -182,6 +182,47 @@ export const createManagerDashboard = ({ managers, prices = [], now }: ManagerDa
     return new Response(null, { status: 204 });
   };
 
+  const handleDecision = async (request: Request, permission: string): Promise<Response> => {
+    const token = readCookie(request, "manager_session");
+    const session = token ? sessions.get(token) : undefined;
+    const currentTime = now().getTime();
+    if (
+      session &&
+      (currentTime - session.lastActivityAt >= IDLE_TIMEOUT_MS || currentTime - session.signedInAt >= ABSOLUTE_TIMEOUT_MS)
+    ) {
+      if (token) sessions.delete(token);
+      return new Response(null, { status: 401 });
+    }
+    const manager = session ? managers.find((candidate) => candidate.name === session.name) : undefined;
+    if (!manager) {
+      return new Response(null, { status: 401 });
+    }
+    session.lastActivityAt = currentTime;
+
+    const csrfCookie = readCookie(request, "manager_csrf");
+    const csrfHeader = request.headers.get("x-csrf-token");
+    if (!csrfCookie || !csrfHeader || !safeEqual(csrfCookie, csrfHeader)) {
+      return new Response(null, { status: 403 });
+    }
+
+    if (!manager.permissions?.includes(permission)) {
+      return new Response(null, { status: 403 });
+    }
+
+    let totp = "";
+    try {
+      const form = await request.formData();
+      totp = String(form.get("totp") ?? "");
+    } catch {
+      return new Response(null, { status: 400 });
+    }
+    if (!safeEqual(totp, generateTotp(manager.totpSecret, currentTime))) {
+      return new Response(null, { status: 403 });
+    }
+
+    return new Response(null, { status: 204 });
+  };
+
   const handleDashboardRequest = async (request: Request): Promise<Response> => {
     const url = new URL(request.url);
 
@@ -191,6 +232,14 @@ export const createManagerDashboard = ({ managers, prices = [], now }: ManagerDa
 
     if (url.pathname === "/managers/prices") {
       return handlePrices(request);
+    }
+
+    if (request.method === "POST" && url.pathname === "/managers/customer-access-recovery") {
+      return handleDecision(request, "customer-access-recovery");
+    }
+
+    if (request.method === "POST" && url.pathname === "/managers/refund-decisions") {
+      return handleDecision(request, "refund-decisions");
     }
 
     return new Response(null, { status: 404 });
