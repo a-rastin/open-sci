@@ -459,6 +459,34 @@ export function createTelegramWebhookHandler({
       }
     };
 
+    const discardActiveDraft = async (
+      updateId: number,
+      chatId: number,
+      actorId: number,
+    ) => {
+      if (!privateDrfBaseUrl || !workloadCredential) {
+        return;
+      }
+      try {
+        await fetch(`${privateDrfBaseUrl}/private/v1/intake`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${workloadCredential}`,
+            "Idempotency-Key": `${updateId}:discard-intake`,
+          },
+          body: JSON.stringify({
+            update_id: updateId,
+            action: "discard-intake",
+            actor: { telegram_id: actorId },
+            chat: { id: chatId, type: "private" },
+          }),
+        });
+      } catch {
+        // Keep the webhook acknowledgement.
+      }
+    };
+
     const sendIntakeAnswer = async (options: {
       updateId: number;
       chatId: number;
@@ -642,6 +670,13 @@ export function createTelegramWebhookHandler({
             ) {
               await sendVerificationInstructions(message.chat.id);
             } else {
+              if (typeof update.update_id === "number") {
+                await discardActiveDraft(
+                  update.update_id,
+                  message.chat.id,
+                  message.from.id,
+                );
+              }
               await sendDestination(message.chat.id, destination, message.from.id);
             }
           }
@@ -880,6 +915,13 @@ export function createTelegramWebhookHandler({
           ) {
             await sendVerificationInstructions(callbackQuery.message.chat.id);
           } else {
+            if (typeof update.update_id === "number") {
+              await discardActiveDraft(
+                update.update_id,
+                callbackQuery.message.chat.id,
+                callbackQuery.from.id,
+              );
+            }
             await sendDestination(callbackQuery.message.chat.id, destination, callbackQuery.from.id);
           }
         } else {

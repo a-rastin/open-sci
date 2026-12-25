@@ -1057,6 +1057,87 @@ export function createPrivateDrfHandler({
         }
       }
 
+      if (body.action === "discard-intake") {
+        if (
+          typeof actorId !== "number" ||
+          !Number.isSafeInteger(actorId) ||
+          body.chat?.type !== "private" ||
+          body.chat?.id !== actorId ||
+          typeof body.update_id !== "number" ||
+          !Number.isSafeInteger(body.update_id)
+        ) {
+          return Response.json({ outcome: "invalid_request" }, { status: 422 });
+        }
+        const idempotencyKey = request.headers.get("idempotency-key");
+        const expectedIdempotencyKey = `${body.update_id}:discard-intake`;
+        if (!idempotencyKey || idempotencyKey !== expectedIdempotencyKey) {
+          return Response.json({ outcome: "invalid_idempotency_key" }, { status: 422 });
+        }
+        const requestHash = createHash("sha256")
+          .update(
+            JSON.stringify([
+              body.update_id,
+              body.action,
+              actorId,
+              body.chat?.id ?? null,
+              body.chat?.type,
+            ]),
+          )
+          .digest("hex");
+        type DiscardResult = { status: number; outcome: string };
+        try {
+          await ensureSchema();
+          const result = await database.transaction(
+            async (tx): Promise<DiscardResult> => {
+              const reserved = await tx.query(
+                "insert into idempotency_keys (idempotency_key, request_hash) values ($1, $2) on conflict (idempotency_key) do nothing returning idempotency_key",
+                [idempotencyKey, requestHash],
+              );
+              if (reserved.rows.length === 0) {
+                const existing = await tx.query<StoredIdempotencyRow>(
+                  "select request_hash, status, outcome, customer_id, approval_token, attempt_id, draft_id from idempotency_keys where idempotency_key = $1",
+                  [idempotencyKey],
+                );
+                const stored = existing.rows[0];
+                if (!stored || !sameRequest(stored, requestHash)) {
+                  return { status: 409, outcome: "conflict" };
+                }
+                return {
+                  status: stored.status ?? 409,
+                  outcome: stored.outcome ?? "conflict",
+                };
+              }
+              const association = await tx.query<{ customer_id: string }>(
+                "select customer_id from customer_associations where telegram_id = $1 and active = true",
+                [actorId],
+              );
+              if (association.rows.length === 0) {
+                await tx.query("delete from idempotency_keys where idempotency_key = $1", [
+                  idempotencyKey,
+                ]);
+                return { status: 403, outcome: "forbidden" };
+              }
+              const customerId = association.rows[0].customer_id;
+              await tx.query("delete from order_drafts where customer_id = $1", [customerId]);
+              await tx.query(
+                "update idempotency_keys set status = $2, outcome = $3, customer_id = $4 where idempotency_key = $1",
+                [idempotencyKey, 200, "draft_discarded", customerId],
+              );
+              return { status: 200, outcome: "draft_discarded" };
+            },
+          );
+          if (result.status === 403) {
+            return Response.json({ outcome: "forbidden" }, { status: 403 });
+          }
+          if (result.outcome === "draft_discarded") {
+            return Response.json({ outcome: "draft_discarded" }, { status: 200 });
+          }
+          return Response.json({ outcome: "conflict" }, { status: 409 });
+        } catch {
+          return Response.json({ outcome: "dependency_unavailable" }, { status: 503 });
+        }
+      }
+
       if (
         body.action !== "start-intake" ||
         typeof actorId !== "number" ||
