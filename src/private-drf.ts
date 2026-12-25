@@ -25,6 +25,8 @@ const normalizePhone = (raw: unknown): string | null => {
   let value = raw.trim().replace(/[\s().-]/g, "");
   if (value.startsWith("00")) {
     value = `+${value.slice(2)}`;
+  } else if (value.startsWith("98")) {
+    value = `+${value}`;
   }
   if (!/^\+[1-9]\d{7,14}$/.test(value)) {
     return null;
