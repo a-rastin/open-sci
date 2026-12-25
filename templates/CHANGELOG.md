@@ -1,0 +1,60 @@
+---
+name: CHANGELOG.md
+---
+
+# CHANGELOG
+
+All notable changes to this project are documented here.
+Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) · Versioning: [SemVer](https://semver.org/)
+
+> **Agent rule:** Prepend new entries under `[Unreleased]` only. Never rewrite released sections. Keep bullets to 1–2 lines, include affected paths/symbols, and document breaking changes or failed approaches under `Breaking` / `Known Issues`.
+
+## [Unreleased]
+
+### Added
+- **[scope]** Short description of new capability. (`path/to/file.ext`, `SymbolName`)
+
+### Changed
+- **[scope]** Behavior or architecture change and *why* it changed. (`path/to/file.ext`)
+
+### Fixed
+- **[scope]** Root cause → fix. (`path/to/file.ext`)
+
+### Removed
+- **[scope]** What was removed and its replacement, if any.
+
+### Security
+- **[scope]** Vulnerability class mitigated or dependency bumped.
+
+### Breaking
+- **[scope]** Contract/API/schema/env change. **Migration:** exact step or new key/flag.
+
+### Known Issues / Reverted
+- **[scope]** What failed or was rolled back (prevents agents from retrying the same dead end).
+
+---
+
+## [1.2.0] - 2026-12-23
+
+### Added
+- **[auth]** Token refresh endpoint with rotating refresh tokens. (`src/auth/refresh.ts`, `rotateRefreshToken`)
+- **[cli]** `--dry-run` flag to preview config migrations without writing files. (`src/cli/migrate.ts`)
+
+### Changed
+- **[db]** Switched session store from in-memory map to Redis TTL keys to survive restarts. (`src/store/session.ts`)
+
+### Fixed
+- **[parser]** Crash on empty frontmatter blocks by guarding null YAML output before key lookup. (`src/parser/meta.ts`)
+
+### Breaking
+- **[env]** Renamed `API_KEY` → `SERVICE_API_KEY`. **Migration:** update `.env` and container secrets.
+
+### Verified
+- `pytest tests/auth` (pass), `npm run build` (pass)
+
+---
+
+## [1.1.0] - 2026-12-01
+
+### Added
+- **[core]** Initial release baseline.
