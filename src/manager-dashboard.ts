@@ -78,6 +78,7 @@ const ABSOLUTE_TIMEOUT_MS = 8 * 60 * 60_000;
 
 export const createManagerDashboard = ({ managers, prices = [], now }: ManagerDashboardOptions) => {
   const sessions = new Map<string, { name: string; signedInAt: number; lastActivityAt: number }>();
+  const failedSignIns = new Map<string, number>();
   const offboarded = new Set<string>();
   const priceEntries = prices.map((entry) => ({ ...entry }));
 
@@ -94,13 +95,20 @@ export const createManagerDashboard = ({ managers, prices = [], now }: ManagerDa
       return new Response(null, { status: 400 });
     }
 
+    if ((failedSignIns.get(name) ?? 0) >= 10) {
+      return new Response(null, { status: 429 });
+    }
+
     const manager = managers.find((candidate) => candidate.name === name);
     const passwordMatches = manager ? safeEqual(password, manager.password) : false;
     const totpMatches = manager ? safeEqual(totp, generateTotp(manager.totpSecret, now().getTime())) : false;
 
     if (!manager || offboarded.has(manager.name) || !passwordMatches || !totpMatches) {
+      failedSignIns.set(name, (failedSignIns.get(name) ?? 0) + 1);
       return new Response(null, { status: 401 });
     }
+
+    failedSignIns.delete(name);
 
     const token = randomBytes(32).toString("base64url");
     const csrfToken = randomBytes(32).toString("base64url");
