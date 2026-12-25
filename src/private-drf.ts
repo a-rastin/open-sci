@@ -182,7 +182,7 @@ export function createPrivateDrfHandler({
       return conflictResult;
     }
     const insertedAssociation = await tx.query(
-      "insert into customer_associations (telegram_id, customer_id) values ($1, $2) on conflict (telegram_id) do nothing returning telegram_id",
+      "insert into customer_associations (telegram_id, customer_id, active) values ($1, $2, true) on conflict (telegram_id) do update set customer_id = excluded.customer_id, active = true returning telegram_id",
       [actorId, customerId],
     );
     if (insertedAssociation.rows.length === 0) {
