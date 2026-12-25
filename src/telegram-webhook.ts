@@ -733,6 +733,7 @@ export function createTelegramWebhookHandler({
           chat_id: message.chat.id,
           text: "لطفاً توضیحات اضافه را به صورت متن ارسال کنید. ارسال فایل یا تصویر در این مرحله پذیرفته نیست.",
         });
+        await intakePrompt(message.chat.id, draft.step, draft.service);
       }
       return new Response(null, { status: 200 });
     }
