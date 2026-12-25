@@ -67,6 +67,8 @@ export function createTelegramWebhookHandler({
       update_id?: number;
       message?: {
         text?: string;
+        document?: unknown;
+        photo?: unknown;
         from?: { id: number };
         chat?: { id: number; type?: string };
         contact?: { user_id?: number; phone_number?: string };
@@ -647,6 +649,25 @@ export function createTelegramWebhookHandler({
           await sendJoinInstructions(message.chat.id);
         }
       }
+    }
+
+    if (
+      message?.chat?.type === "private" &&
+      message.chat &&
+      message.from &&
+      typeof update.update_id === "number" &&
+      privateDrfBaseUrl &&
+      workloadCredential &&
+      (message.document !== undefined || message.photo !== undefined)
+    ) {
+      const draft = await readActiveDraft(message.chat.id, message.from.id);
+      if (draft && draft.step === "extra_details") {
+        await callTelegram(botToken, "sendMessage", {
+          chat_id: message.chat.id,
+          text: "لطفاً توضیحات اضافه را به صورت متن ارسال کنید. ارسال فایل یا تصویر در این مرحله پذیرفته نیست.",
+        });
+      }
+      return new Response(null, { status: 200 });
     }
 
     if (
