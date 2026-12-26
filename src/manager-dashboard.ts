@@ -2553,13 +2553,13 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
         uploadResult = null;
       }
       const messageId = Number(uploadResult?.result?.message_id);
-      const chatId = Number(uploadResult?.result?.chat?.id ?? archiveChatId);
+      const chatId = Number(uploadResult?.result?.chat?.id);
       const fileId = uploadResult?.result?.document?.file_id;
       if (
         !uploadResponse.ok ||
         uploadResult?.ok !== true ||
         !Number.isSafeInteger(messageId) ||
-        !Number.isSafeInteger(chatId) ||
+        chatId !== archiveChatId ||
         typeof fileId !== "string" ||
         fileId.length === 0
       ) {
