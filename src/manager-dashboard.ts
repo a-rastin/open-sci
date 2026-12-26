@@ -100,6 +100,25 @@ const RECOVERY_SCHEMA = `
   alter table pending_transfers add column if not exists version integer not null default 1;
 `;
 
+const GIFT_CODE_SCHEMA = `
+  create table if not exists audit_entries (
+    id serial primary key,
+    manager text not null,
+    role text not null,
+    target text not null,
+    reason text not null,
+    created_at timestamptz not null default now()
+  );
+  create table if not exists gift_codes (
+    code text primary key,
+    amount integer not null,
+    expires_at timestamptz,
+    redeemed_by text,
+    redeemed_at timestamptz,
+    created_at timestamptz not null default now()
+  );
+`;
+
 export const createManagerDashboard = ({ managers, prices = [], files = [], database, now }: ManagerDashboardOptions) => {
   const sessions = new Map<string, { name: string; signedInAt: number; lastActivityAt: number }>();
   const failedSignIns = new Map<string, number>();
@@ -108,6 +127,9 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
   let recoverySchemaReady: Promise<unknown> | undefined;
   const ensureRecoverySchema = () =>
     (recoverySchemaReady ??= database!.exec(RECOVERY_SCHEMA));
+  let giftCodeSchemaReady: Promise<unknown> | undefined;
+  const ensureGiftCodeSchema = () =>
+    (giftCodeSchemaReady ??= database!.exec(GIFT_CODE_SCHEMA));
 
   const signIn = async (request: Request): Promise<Response> => {
     let name = "";
@@ -487,6 +509,95 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
     }
   };
 
+  const handleGiftCodes = async (request: Request): Promise<Response> => {
+    const token = readCookie(request, "manager_session");
+    const session = token ? sessions.get(token) : undefined;
+    const currentTime = now().getTime();
+    if (
+      session &&
+      (currentTime - session.lastActivityAt >= IDLE_TIMEOUT_MS || currentTime - session.signedInAt >= ABSOLUTE_TIMEOUT_MS)
+    ) {
+      if (token) sessions.delete(token);
+      return new Response(null, { status: 401 });
+    }
+    const manager = session ? managers.find((candidate) => candidate.name === session.name) : undefined;
+    if (!manager) {
+      return new Response(null, { status: 401 });
+    }
+    session.lastActivityAt = currentTime;
+
+    const csrfCookie = readCookie(request, "manager_csrf");
+    const csrfHeader = request.headers.get("x-csrf-token");
+    if (!csrfCookie || !csrfHeader || !safeEqual(csrfCookie, csrfHeader)) {
+      return new Response(null, { status: 403 });
+    }
+
+    if (!manager.permissions?.includes("commerce")) {
+      return new Response(null, { status: 403 });
+    }
+
+    let form: FormData;
+    try {
+      form = await request.formData();
+    } catch {
+      return new Response(null, { status: 400 });
+    }
+    for (const key of form.keys()) {
+      if (key !== "amount" && key !== "expiresAt") {
+        return new Response(null, { status: 422 });
+      }
+    }
+
+    const amountText = String(form.get("amount") ?? "");
+    const amount = /^[1-9]\d*$/.test(amountText) ? Number(amountText) : Number.NaN;
+    if (!Number.isSafeInteger(amount)) {
+      return new Response(null, { status: 422 });
+    }
+
+    const rawExpiry = form.get("expiresAt");
+    const expiryText = typeof rawExpiry === "string" ? rawExpiry.trim() : "";
+    let expiresAt: Date | null = null;
+    if (expiryText.length > 0) {
+      const parsed = new Date(expiryText);
+      if (Number.isNaN(parsed.getTime())) {
+        return new Response(null, { status: 422 });
+      }
+      expiresAt = parsed;
+    }
+    const expiresAtIso = expiresAt ? expiresAt.toISOString() : null;
+    const code = randomBytes(16).toString("base64url");
+
+    try {
+      await ensureGiftCodeSchema();
+      await database!.transaction(async (tx) => {
+        await tx.query(
+          "insert into gift_codes (code, amount, expires_at) values ($1, $2, $3)",
+          [code, amount, expiresAt],
+        );
+        await tx.query(
+          "insert into audit_entries (manager, role, target, reason, created_at) values ($1, $2, $3, $4, $5)",
+          [
+            manager.name,
+            "commerce",
+            "gift_code",
+            `amount=${amount}; expiresAt=${expiresAtIso ?? "none"}`,
+            now(),
+          ],
+        );
+      });
+    } catch {
+      return new Response(null, { status: 503 });
+    }
+
+    return Response.json(
+      {
+        outcome: "gift_code_issued",
+        gift_code: { code, amount, expires_at: expiresAtIso },
+      },
+      { status: 201 },
+    );
+  };
+
   const handleFile = async (request: Request, owner: "orderId" | "revisionRequestId", ownerId: string, fileId: string): Promise<Response> => {
     const token = readCookie(request, "manager_session");
     const session = token ? sessions.get(token) : undefined;
@@ -543,6 +654,10 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
 
     if (request.method === "POST" && url.pathname === "/managers/refund-decisions") {
       return handleDecision(request, "refund-decisions");
+    }
+
+    if (request.method === "POST" && url.pathname === "/managers/gift-codes") {
+      return database ? handleGiftCodes(request) : new Response(null, { status: 503 });
     }
 
     return new Response(null, { status: 404 });
