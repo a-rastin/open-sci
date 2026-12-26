@@ -503,6 +503,46 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
   const ensureOrderAccessSchema = () =>
     (orderAccessSchemaReady ??= database!.exec(ORDER_ACCESS_SCHEMA));
 
+  const authorizeRead = (
+    request: Request,
+    permission: string,
+  ): { manager: ManagerAccount } | Response => {
+    const token = readCookie(request, "manager_session");
+    const session = token ? sessions.get(token) : undefined;
+    const currentTime = now().getTime();
+    if (
+      session &&
+      (currentTime - session.lastActivityAt >= IDLE_TIMEOUT_MS ||
+        currentTime - session.signedInAt >= ABSOLUTE_TIMEOUT_MS)
+    ) {
+      if (token) sessions.delete(token);
+      return new Response(null, { status: 401 });
+    }
+    const manager = session
+      ? managers.find((candidate) => candidate.name === session.name)
+      : undefined;
+    if (!manager || !session) {
+      return new Response(null, { status: 401 });
+    }
+    session.lastActivityAt = currentTime;
+    if (!manager.permissions?.includes(permission)) {
+      return new Response(null, { status: 403 });
+    }
+    return { manager };
+  };
+
+  const appendAudit = async (
+    manager: string,
+    role: string,
+    target: string,
+    reason: string,
+  ) => {
+    await database!.query(
+      "insert into audit_entries (manager, role, target, reason, created_at) values ($1, $2, $3, $4, $5)",
+      [manager, role, target, reason, now()],
+    );
+  };
+
   const signIn = async (request: Request): Promise<Response> => {
     let name = "";
     let password = "";
@@ -915,13 +955,51 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
     }
     session.lastActivityAt = currentTime;
 
-    const csrfCookie = readCookie(request, "manager_csrf");
-    const csrfHeader = request.headers.get("x-csrf-token");
-    if (!csrfCookie || !csrfHeader || !safeEqual(csrfCookie, csrfHeader)) {
-      return new Response(null, { status: 403 });
+    if (request.method === "GET") {
+      if (!manager.permissions?.includes("commerce")) {
+        return new Response(null, { status: 403 });
+      }
+      try {
+        await ensureGiftCodeSchema();
+        const rows = await database!.query<{
+          amount: number | string;
+          expires_at: Date | string | null;
+          redeemed_at: Date | string | null;
+        }>(
+          "select amount, expires_at, redeemed_at from gift_codes order by created_at, code",
+        );
+        await appendAudit(
+          manager.name,
+          "commerce",
+          "gift_codes",
+          "gift_codes_view_read",
+        );
+        return Response.json({
+          outcome: "gift_codes_view_read",
+          gift_codes: rows.rows.map((row) => ({
+            amount: Number(row.amount),
+            expires_at:
+              row.expires_at == null
+                ? null
+                : new Date(row.expires_at).toISOString(),
+            redeemed_at:
+              row.redeemed_at == null
+                ? null
+                : new Date(row.redeemed_at).toISOString(),
+          })),
+        });
+      } catch {
+        return new Response(null, { status: 503 });
+      }
     }
 
     if (!manager.permissions?.includes("commerce")) {
+      return new Response(null, { status: 403 });
+    }
+
+    const csrfCookie = readCookie(request, "manager_csrf");
+    const csrfHeader = request.headers.get("x-csrf-token");
+    if (!csrfCookie || !csrfHeader || !safeEqual(csrfCookie, csrfHeader)) {
       return new Response(null, { status: 403 });
     }
 
@@ -4201,6 +4279,338 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
     }
   };
 
+  const handleWalletView = async (
+    request: Request,
+    customerId: string,
+  ): Promise<Response> => {
+    const auth = authorizeRead(request, "commerce");
+    if (auth instanceof Response) return auth;
+    if (!database) return new Response(null, { status: 503 });
+    try {
+      await ensureOrderAccessSchema();
+      const customerRows = await database.query(
+        "select id from customers where id = $1",
+        [customerId],
+      );
+      if (customerRows.rows.length === 0) {
+        return new Response(null, { status: 404 });
+      }
+      const grantRows = await database.query<{
+        id: string;
+        source: string;
+        amount: number | string;
+        created_at: Date | string;
+      }>(
+        "select id, source, amount, created_at from wallet_grants where customer_id = $1 order by created_at, id",
+        [customerId],
+      );
+      const spendRows = await database.query<{
+        id: string;
+        order_id: string | null;
+        grant_id: string;
+        amount: number | string;
+        created_at: Date | string;
+      }>(
+        "select id, order_id, grant_id, amount, created_at from wallet_spends where customer_id = $1 order by created_at, id",
+        [customerId],
+      );
+      const holdRows = await database.query<{
+        id: string;
+        attempt_id: string;
+        grant_id: string;
+        amount: number | string;
+        status: string;
+        created_at: Date | string;
+      }>(
+        "select id, attempt_id, grant_id, amount, status, created_at from wallet_holds where customer_id = $1 order by created_at, id",
+        [customerId],
+      );
+      const grants = grantRows.rows.map((row) => ({
+        id: row.id,
+        source: row.source,
+        amount: Number(row.amount),
+        created_at: new Date(row.created_at).toISOString(),
+      }));
+      const spends = spendRows.rows.map((row) => ({
+        id: row.id,
+        order_id: row.order_id,
+        grant_id: row.grant_id,
+        amount: Number(row.amount),
+        created_at: new Date(row.created_at).toISOString(),
+      }));
+      const holds = holdRows.rows.map((row) => ({
+        id: row.id,
+        attempt_id: row.attempt_id,
+        grant_id: row.grant_id,
+        amount: Number(row.amount),
+        status: row.status,
+        created_at: new Date(row.created_at).toISOString(),
+      }));
+      const spendableStars =
+        grants.reduce((total, grant) => total + grant.amount, 0) -
+        spends.reduce((total, spend) => total + spend.amount, 0) -
+        holds
+          .filter((hold) => hold.status === "active")
+          .reduce((total, hold) => total + hold.amount, 0);
+      await appendAudit(
+        auth.manager.name,
+        "commerce",
+        `customer_wallet:${customerId}`,
+        "wallet_view_read",
+      );
+      return Response.json({
+        outcome: "wallet_view_read",
+        wallet: {
+          spendable_stars: spendableStars,
+          grants,
+          spends,
+          holds,
+        },
+      });
+    } catch {
+      return new Response(null, { status: 503 });
+    }
+  };
+
+  const handleReferralView = async (
+    request: Request,
+    customerId: string,
+  ): Promise<Response> => {
+    const auth = authorizeRead(request, "commerce");
+    if (auth instanceof Response) return auth;
+    if (!database) return new Response(null, { status: 503 });
+    try {
+      await ensureOrderAccessSchema();
+      const customerRows = await database.query(
+        "select id from customers where id = $1",
+        [customerId],
+      );
+      if (customerRows.rows.length === 0) {
+        return new Response(null, { status: 404 });
+      }
+      const summaryRows = await database.query<{
+        invited_customers: number | string;
+        qualifying_purchases: number | string;
+        earned_stars: number | string;
+      }>(
+        "select (select count(*) from referrals where referrer_customer_id = $1) as invited_customers, (select count(*) from referral_rewards where referrer_customer_id = $1) as qualifying_purchases, (select coalesce(sum(amount), 0) from referral_rewards where referrer_customer_id = $1) as earned_stars",
+        [customerId],
+      );
+      const summary = summaryRows.rows[0];
+      await appendAudit(
+        auth.manager.name,
+        "commerce",
+        `customer_referrals:${customerId}`,
+        "referral_view_read",
+      );
+      return Response.json({
+        outcome: "referral_view_read",
+        referrals: {
+          invited_customers: Number(summary.invited_customers),
+          qualifying_purchases: Number(summary.qualifying_purchases),
+          earned_stars: Number(summary.earned_stars),
+        },
+      });
+    } catch {
+      return new Response(null, { status: 503 });
+    }
+  };
+
+  const handlePaymentsView = async (request: Request): Promise<Response> => {
+    const auth = authorizeRead(request, "commerce");
+    if (auth instanceof Response) return auth;
+    if (!database) return new Response(null, { status: 503 });
+    const orderId = new URL(request.url).searchParams.get("orderId") ?? "";
+    if (!orderId) {
+      return new Response(null, { status: 422 });
+    }
+    try {
+      await ensureOrderAccessSchema();
+      const orderRows = await database.query<{
+        id: string;
+        status: string;
+        draft_id: string;
+      }>("select id, status, draft_id from orders where id = $1", [orderId]);
+      const order = orderRows.rows[0];
+      if (!order) {
+        return new Response(null, { status: 404 });
+      }
+      const paymentRows = await database.query<{
+        kind: string;
+        status: string;
+        amount: number | string;
+      }>(
+        "select kind, status, amount from installment_payments where order_id = $1 order by created_at, id",
+        [orderId],
+      );
+      const attemptRows = await database.query<{
+        id: string;
+        status: string;
+        funding: string;
+        amount: number | string;
+      }>(
+        "select id, status, funding, amount from settlement_attempts where draft_id = $1 order by created_at, id",
+        [order.draft_id],
+      );
+      await appendAudit(
+        auth.manager.name,
+        "commerce",
+        `order_payments:${orderId}`,
+        "payments_view_read",
+      );
+      return Response.json({
+        outcome: "payments_view_read",
+        order: { id: order.id, status: order.status },
+        payments: paymentRows.rows.map((payment) => ({
+          kind: payment.kind,
+          status: payment.status,
+          amount: Number(payment.amount),
+        })),
+        settlement_attempts: attemptRows.rows.map((attempt) => ({
+          id: attempt.id,
+          status: attempt.status,
+          funding: attempt.funding,
+          amount: Number(attempt.amount),
+        })),
+      });
+    } catch {
+      return new Response(null, { status: 503 });
+    }
+  };
+
+  const handleDeliveryView = async (
+    request: Request,
+    orderId: string,
+  ): Promise<Response> => {
+    const auth = authorizeRead(request, "fulfilment");
+    if (auth instanceof Response) return auth;
+    if (!database) return new Response(null, { status: 503 });
+    try {
+      await ensureOrderAccessSchema();
+      const orderRows = await database.query<{ id: string; status: string }>(
+        "select id, status from orders where id = $1",
+        [orderId],
+      );
+      if (orderRows.rows.length === 0) {
+        return new Response(null, { status: 404 });
+      }
+      const deliverableRows = await database.query<{
+        id: string;
+        version: number | string;
+        package_name: string;
+      }>(
+        "select id, version, package_name from deliverables where order_id = $1 order by version, id",
+        [orderId],
+      );
+      const attemptRows = await database.query<{
+        id: string;
+        status: string;
+      }>(
+        "select da.id, da.status from delivery_attempts da join work_items wi on wi.id = da.work_id where wi.order_id = $1 order by da.created_at, da.id",
+        [orderId],
+      );
+      await appendAudit(
+        auth.manager.name,
+        "fulfilment",
+        `order_delivery:${orderId}`,
+        "package_delivery_view_read",
+      );
+      return Response.json({
+        outcome: "package_delivery_view_read",
+        order: {
+          id: orderRows.rows[0].id,
+          status: orderRows.rows[0].status,
+        },
+        deliverables: deliverableRows.rows.map((row) => ({
+          id: row.id,
+          version: Number(row.version),
+          package_name: row.package_name,
+        })),
+        delivery_attempts: attemptRows.rows.map((row) => ({
+          id: row.id,
+          status: row.status,
+        })),
+      });
+    } catch {
+      return new Response(null, { status: 503 });
+    }
+  };
+
+  const handleRevisionView = async (
+    request: Request,
+    revisionRequestId: string,
+  ): Promise<Response> => {
+    const auth = authorizeRead(request, "fulfilment");
+    if (auth instanceof Response) return auth;
+    if (!database) return new Response(null, { status: 503 });
+    try {
+      await ensureOrderAccessSchema();
+      const revisionRows = await database.query<{
+        id: string;
+        order_id: string;
+        status: string;
+        content_version: number | string;
+        submitted_at: Date | string;
+        kind: string;
+        fee_stars: number | string;
+        payment_status: string;
+        confirmed_at: Date | string | null;
+        due_at: Date | string | null;
+        reason: string | null;
+      }>(
+        "select id, order_id, status, content_version, submitted_at, kind, fee_stars, payment_status, confirmed_at, due_at, reason from revision_requests where id = $1",
+        [revisionRequestId],
+      );
+      const revision = revisionRows.rows[0];
+      if (!revision) {
+        return new Response(null, { status: 404 });
+      }
+      const fileRows = await database.query<{
+        id: string;
+        content_type: string;
+        byte_length: number | string;
+      }>(
+        "select id, content_type, byte_length from revision_files where revision_request_id = $1 order by created_at, id",
+        [revisionRequestId],
+      );
+      await appendAudit(
+        auth.manager.name,
+        "fulfilment",
+        `revision_request:${revisionRequestId}`,
+        "revision_request_view_read",
+      );
+      return Response.json({
+        outcome: "revision_request_view_read",
+        revision_request: {
+          id: revision.id,
+          order_id: revision.order_id,
+          status: revision.status,
+          content_version: Number(revision.content_version),
+          submitted_at: new Date(revision.submitted_at).toISOString(),
+          kind: revision.kind,
+          fee_stars: Number(revision.fee_stars),
+          payment_status: revision.payment_status,
+          confirmed_at:
+            revision.confirmed_at == null
+              ? null
+              : new Date(revision.confirmed_at).toISOString(),
+          due_at:
+            revision.due_at == null
+              ? null
+              : new Date(revision.due_at).toISOString(),
+          reason: revision.reason,
+          files: fileRows.rows.map((row) => ({
+            id: row.id,
+            content_type: row.content_type,
+            byte_length: Number(row.byte_length),
+          })),
+        },
+      });
+    } catch {
+      return new Response(null, { status: 503 });
+    }
+  };
+
   const handleCustomerView = async (request: Request, customerId: string): Promise<Response> => {
     const token = readCookie(request, "manager_session");
     const session = token ? sessions.get(token) : undefined;
@@ -4312,6 +4722,16 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
   const handleDashboardRequest = async (request: Request): Promise<Response> => {
     const url = new URL(request.url);
 
+    const customerWallet = url.pathname.match(/^\/managers\/customers\/([^/]+)\/wallet$/);
+    if (request.method === "GET" && customerWallet) {
+      return handleWalletView(request, decodeURIComponent(customerWallet[1]));
+    }
+
+    const customerReferrals = url.pathname.match(/^\/managers\/customers\/([^/]+)\/referrals$/);
+    if (request.method === "GET" && customerReferrals) {
+      return handleReferralView(request, decodeURIComponent(customerReferrals[1]));
+    }
+
     const customerView = url.pathname.match(/^\/managers\/customers\/([^/]+)$/);
     if (request.method === "GET" && customerView) {
       return database ? handleCustomerView(request, decodeURIComponent(customerView[1])) : new Response(null, { status: 503 });
@@ -4352,6 +4772,11 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
       return database ? handleCancellation(request, decodeURIComponent(orderCancellation[1])) : new Response(null, { status: 503 });
     }
 
+    const orderDelivery = url.pathname.match(/^\/managers\/orders\/([^/]+)\/delivery$/);
+    if (request.method === "GET" && orderDelivery) {
+      return handleDeliveryView(request, decodeURIComponent(orderDelivery[1]));
+    }
+
     const orderDetail = url.pathname.match(/^\/managers\/orders\/([^/]+)$/);
     if (request.method === "GET" && orderDetail) {
       return database ? handleOrderDetail(request, decodeURIComponent(orderDetail[1])) : new Response(null, { status: 503 });
@@ -4380,6 +4805,11 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
       return handleFile(request, "revisionRequestId", decodeURIComponent(revisionFile[1]), decodeURIComponent(revisionFile[2]));
     }
 
+    const revisionView = url.pathname.match(/^\/managers\/revision-requests\/([^/]+)$/);
+    if (request.method === "GET" && revisionView) {
+      return handleRevisionView(request, decodeURIComponent(revisionView[1]));
+    }
+
     if (request.method === "POST" && url.pathname === "/managers/sign-in") {
       return signIn(request);
     }
@@ -4392,6 +4822,10 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
       return database ? handleRecovery(request) : handleDecision(request, "customer-access-recovery");
     }
 
+    if (request.method === "GET" && url.pathname === "/managers/payments") {
+      return handlePaymentsView(request);
+    }
+
     if (request.method === "GET" && url.pathname === "/managers/refunds") {
       return database ? handleRefundsRead(request) : new Response(null, { status: 503 });
     }
@@ -4400,7 +4834,7 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
       return database ? handleRefundDecision(request) : handleDecision(request, "refund-decisions");
     }
 
-    if (request.method === "POST" && url.pathname === "/managers/gift-codes") {
+    if ((request.method === "GET" || request.method === "POST") && url.pathname === "/managers/gift-codes") {
       return database ? handleGiftCodes(request) : new Response(null, { status: 503 });
     }
 
