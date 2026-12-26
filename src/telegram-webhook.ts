@@ -370,10 +370,21 @@ export function createTelegramWebhookHandler({
                 ]);
               }
               text = lines.join("\n");
-              if (body.has_next) {
-                const nextPage = (body.page ?? page) + 1;
+              const currentPage = body.page ?? page;
+              if (currentPage > 1) {
                 rows.push([
-                  { text: "بعدی", callback_data: `orders:page:${nextPage}` },
+                  {
+                    text: "قبلی",
+                    callback_data: `orders:page:${currentPage - 1}`,
+                  },
+                ]);
+              }
+              if (body.has_next) {
+                rows.push([
+                  {
+                    text: "بعدی",
+                    callback_data: `orders:page:${currentPage + 1}`,
+                  },
                 ]);
               }
             }
