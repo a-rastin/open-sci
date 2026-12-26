@@ -257,10 +257,10 @@ const FILE_ANSWER_STEPS = new Set([
   "study_data_file",
 ]);
 
-const MAX_SOURCE_FILE_BYTES = 20 * 1024 * 1024;
+export const MAX_SOURCE_FILE_BYTES = 20 * 1024 * 1024;
 const NON_DEPOSIT_APPROVAL_WINDOW_MS = 15 * 60 * 1000;
 const NON_DEPOSIT_SETTLEMENT_GRACE_MS = 5 * 60 * 1000;
-const DOCX_MIME =
+export const DOCX_MIME =
   "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
 const XLSX_MIME =
   "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
@@ -333,7 +333,7 @@ const validateCsv = (bytes: Uint8Array): boolean => {
   return rows.every((cells) => cells.length === width);
 };
 
-const validateSourceFile = (
+export const validateSourceFile = (
   bytes: Uint8Array,
   declaredLengths: unknown[],
 ): string | null => {

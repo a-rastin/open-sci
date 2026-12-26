@@ -1,8 +1,14 @@
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { inflateRawSync } from "node:zlib";
 import type { PGlite } from "@electric-sql/pglite";
 
 import { ensurePriceCatalog, readCatalog } from "./price-catalog";
-import { createPrivateDrfHandler } from "./private-drf";
+import {
+  createPrivateDrfHandler,
+  DOCX_MIME,
+  MAX_SOURCE_FILE_BYTES,
+  validateSourceFile,
+} from "./private-drf";
 
 type ManagerAccount = {
   name: string;
@@ -31,6 +37,7 @@ type ManagerDashboardOptions = {
   database?: PGlite;
   now: () => Date;
   botToken?: string;
+  archiveChatId?: number;
 };
 
 const BASE32_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
@@ -189,9 +196,235 @@ const ORDER_ACCESS_SCHEMA = `
     telegram_file_id text not null,
     created_at timestamptz not null default now()
   );
+  create table if not exists deliverables (
+    id text primary key,
+    order_id text not null references orders(id),
+    version integer not null,
+    package_name text not null,
+    checksum_sha256 text not null,
+    archive_chat_id bigint not null,
+    archive_message_id bigint not null,
+    archive_file_id text not null,
+    created_at timestamptz not null default now(),
+    unique (order_id, version)
+  );
 `;
 
-export const createManagerDashboard = ({ managers, prices = [], files = [], database, now, botToken }: ManagerDashboardOptions) => {
+const DELIVERABLE_PACKAGES: Record<string, { packageName: string; members: string[] }> = {
+  "thesis-proposal-writing": {
+    packageName: "proposal.zip",
+    members: ["proposal.pdf", "proposal.docx", "slides.pdf", "slides.html"],
+  },
+  "research-project-proposal-writing": {
+    packageName: "proposal.zip",
+    members: ["proposal.pdf", "proposal.docx", "slides.pdf", "slides.html"],
+  },
+  "proposal-editing": {
+    packageName: "proposal.zip",
+    members: ["proposal.pdf", "proposal.docx", "slides.pdf", "slides.html"],
+  },
+  "thesis-writing": {
+    packageName: "thesis.zip",
+    members: ["thesis.pdf", "thesis.docx", "slides.pdf", "slides.html"],
+  },
+  "thesis-editing": {
+    packageName: "thesis.zip",
+    members: ["thesis.pdf", "thesis.docx", "slides.pdf", "slides.html"],
+  },
+  "article-writing": {
+    packageName: "paper.zip",
+    members: ["paper.pdf", "paper.docx"],
+  },
+};
+
+const readZipU16 = (bytes: Uint8Array, offset: number): number =>
+  bytes[offset] | (bytes[offset + 1] << 8);
+
+const readZipU32 = (bytes: Uint8Array, offset: number): number =>
+  (bytes[offset] |
+    (bytes[offset + 1] << 8) |
+    (bytes[offset + 2] << 16) |
+    (bytes[offset + 3] << 24)) >>>
+  0;
+
+const readDeliverableZip = (
+  bytes: Uint8Array,
+): Map<string, Uint8Array> | null => {
+  if (
+    bytes.byteLength === 0 ||
+    bytes.byteLength > MAX_SOURCE_FILE_BYTES ||
+    bytes.byteLength < 22
+  ) {
+    return null;
+  }
+  let eocd = -1;
+  const minEocd = Math.max(0, bytes.byteLength - 22 - 0xffff);
+  for (let offset = bytes.byteLength - 22; offset >= minEocd; offset -= 1) {
+    if (readZipU32(bytes, offset) === 0x06054b50) {
+      eocd = offset;
+      break;
+    }
+  }
+  if (eocd < 0) {
+    return null;
+  }
+  const entryCount = readZipU16(bytes, eocd + 10);
+  const directorySize = readZipU32(bytes, eocd + 12);
+  const directoryOffset = readZipU32(bytes, eocd + 16);
+  if (
+    entryCount === 0 ||
+    entryCount > 16 ||
+    directoryOffset + directorySize > eocd ||
+    directoryOffset + directorySize > bytes.byteLength
+  ) {
+    return null;
+  }
+  const entries = new Map<string, Uint8Array>();
+  const maxTotalExpanded = MAX_SOURCE_FILE_BYTES * 4;
+  let totalExpanded = 0;
+  let cursor = directoryOffset;
+  try {
+    for (let index = 0; index < entryCount; index += 1) {
+      if (
+        cursor + 46 > directoryOffset + directorySize ||
+        readZipU32(bytes, cursor) !== 0x02014b50
+      ) {
+        return null;
+      }
+      const versionMadeBy = readZipU16(bytes, cursor + 4);
+      const flags = readZipU16(bytes, cursor + 8);
+      const method = readZipU16(bytes, cursor + 10);
+      const compressedSize = readZipU32(bytes, cursor + 20);
+      const uncompressedSize = readZipU32(bytes, cursor + 24);
+      const nameLength = readZipU16(bytes, cursor + 28);
+      const extraLength = readZipU16(bytes, cursor + 30);
+      const commentLength = readZipU16(bytes, cursor + 32);
+      const externalAttributes = readZipU32(bytes, cursor + 38);
+      const localOffset = readZipU32(bytes, cursor + 42);
+      const nameStart = cursor + 46;
+      const nextCursor = nameStart + nameLength + extraLength + commentLength;
+      if (nextCursor > directoryOffset + directorySize) {
+        return null;
+      }
+      const name = new TextDecoder(flags & 0x800 ? "utf-8" : "latin1").decode(
+        bytes.subarray(nameStart, nameStart + nameLength),
+      );
+      if (
+        name.length === 0 ||
+        name.startsWith("/") ||
+        name.includes("\\") ||
+        name.includes("\0") ||
+        name.split("/").includes("..")
+      ) {
+        return null;
+      }
+      const os = versionMadeBy >>> 8;
+      const unixMode = externalAttributes >>> 16;
+      if (os === 3 && (unixMode & 0xf000) === 0xa000) {
+        return null;
+      }
+      if (
+        entries.has(name) ||
+        (flags & 0x1) !== 0 ||
+        (flags & 0x40) !== 0 ||
+        (method !== 0 && method !== 8)
+      ) {
+        return null;
+      }
+      if (
+        uncompressedSize > MAX_SOURCE_FILE_BYTES ||
+        uncompressedSize > maxTotalExpanded - totalExpanded
+      ) {
+        return null;
+      }
+      if (
+        localOffset + 30 > bytes.byteLength ||
+        readZipU32(bytes, localOffset) !== 0x04034b50
+      ) {
+        return null;
+      }
+      if ((readZipU16(bytes, localOffset + 6) & 0x1) !== 0) {
+        return null;
+      }
+      const dataStart =
+        localOffset +
+        30 +
+        readZipU16(bytes, localOffset + 26) +
+        readZipU16(bytes, localOffset + 28);
+      const dataEnd = dataStart + compressedSize;
+      if (dataEnd > bytes.byteLength) {
+        return null;
+      }
+      const payload = bytes.subarray(dataStart, dataEnd);
+      const expanded =
+        method === 0
+          ? payload
+          : inflateRawSync(payload, {
+              maxOutputLength: MAX_SOURCE_FILE_BYTES,
+            });
+      if (
+        expanded.byteLength > MAX_SOURCE_FILE_BYTES ||
+        expanded.byteLength !== uncompressedSize
+      ) {
+        return null;
+      }
+      totalExpanded += expanded.byteLength;
+      if (totalExpanded > maxTotalExpanded) {
+        return null;
+      }
+      entries.set(name, new Uint8Array(expanded));
+      cursor = nextCursor;
+    }
+  } catch {
+    return null;
+  }
+  return entries;
+};
+
+const validateDeliverablePackage = (
+  service: string,
+  fileName: string,
+  bytes: Uint8Array,
+): string | null => {
+  const spec = DELIVERABLE_PACKAGES[service];
+  if (!spec || fileName !== spec.packageName) {
+    return null;
+  }
+  const entries = readDeliverableZip(bytes);
+  if (!entries || entries.size !== spec.members.length) {
+    return null;
+  }
+  for (const member of spec.members) {
+    const content = entries.get(member);
+    if (!content) {
+      return null;
+    }
+    if (member.endsWith(".pdf")) {
+      if (validateSourceFile(content, []) !== "application/pdf") {
+        return null;
+      }
+    } else if (member.endsWith(".docx")) {
+      if (validateSourceFile(content, []) !== DOCX_MIME) {
+        return null;
+      }
+    } else if (member.endsWith(".html")) {
+      let text: string;
+      try {
+        text = new TextDecoder("utf-8", { fatal: true }).decode(content);
+      } catch {
+        return null;
+      }
+      if (!/<html[\s>]/i.test(text) || !/<\/html>/i.test(text)) {
+        return null;
+      }
+    } else {
+      return null;
+    }
+  }
+  return spec.packageName;
+};
+
+export const createManagerDashboard = ({ managers, prices = [], files = [], database, now, botToken, archiveChatId }: ManagerDashboardOptions) => {
   const sessions = new Map<string, { name: string; signedInAt: number; lastActivityAt: number }>();
   const failedSignIns = new Map<string, number>();
   const offboarded = new Set<string>();
@@ -2084,6 +2317,181 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
     }
   };
 
+  const handleRegisterDeliverable = async (request: Request, orderId: string): Promise<Response> => {
+    const token = readCookie(request, "manager_session");
+    const session = token ? sessions.get(token) : undefined;
+    const currentTime = now().getTime();
+    if (
+      session &&
+      (currentTime - session.lastActivityAt >= IDLE_TIMEOUT_MS || currentTime - session.signedInAt >= ABSOLUTE_TIMEOUT_MS)
+    ) {
+      if (token) sessions.delete(token);
+      return new Response(null, { status: 401 });
+    }
+    const manager = session ? managers.find((candidate) => candidate.name === session.name) : undefined;
+    if (!manager) {
+      return new Response(null, { status: 401 });
+    }
+    session.lastActivityAt = currentTime;
+
+    const csrfCookie = readCookie(request, "manager_csrf");
+    const csrfHeader = request.headers.get("x-csrf-token");
+    if (!csrfCookie || !csrfHeader || !safeEqual(csrfCookie, csrfHeader)) {
+      return new Response(null, { status: 403 });
+    }
+
+    if (!manager.permissions?.includes("fulfilment")) {
+      return new Response(null, { status: 403 });
+    }
+    if (!database) {
+      return new Response(null, { status: 503 });
+    }
+
+    let form: FormData;
+    try {
+      form = await request.formData();
+    } catch {
+      return new Response(null, { status: 400 });
+    }
+    const rawVersion = String(form.get("version") ?? "");
+    const expectedVersion = /^[1-9]\d*$/.test(rawVersion) ? Number(rawVersion) : Number.NaN;
+    const fileValue = form.get("file");
+    if (!Number.isSafeInteger(expectedVersion) || !fileValue || typeof fileValue === "string") {
+      return new Response(null, { status: 422 });
+    }
+    const fileName = typeof (fileValue as File).name === "string" ? (fileValue as File).name : "";
+    let bytes: Uint8Array;
+    try {
+      bytes = new Uint8Array(await (fileValue as Blob).arrayBuffer());
+    } catch {
+      return new Response(null, { status: 422 });
+    }
+
+    try {
+      await ensureOrderAccessSchema();
+      const orderRows = await database.query<{
+        service: string;
+        status: string;
+        version: number | string;
+      }>("select service, status, version from orders where id = $1", [orderId]);
+      const order = orderRows.rows[0];
+      if (!order) {
+        return new Response(null, { status: 404 });
+      }
+      const packageName = validateDeliverablePackage(order.service, fileName, bytes);
+      if (!packageName) {
+        return new Response(null, { status: 422 });
+      }
+      if (order.status !== "in_progress" || Number(order.version) !== expectedVersion) {
+        return new Response(null, { status: 409 });
+      }
+      if (!botToken || typeof archiveChatId !== "number") {
+        return new Response(null, { status: 503 });
+      }
+
+      const checksum = createHash("sha256").update(bytes).digest("hex");
+      const uploadForm = new FormData();
+      uploadForm.append("chat_id", String(archiveChatId));
+      uploadForm.append(
+        "document",
+        new Blob([new Uint8Array(bytes)], { type: "application/zip" }),
+        packageName,
+      );
+      let uploadResponse: Response;
+      try {
+        uploadResponse = await fetch(
+          `https://api.telegram.org/bot${botToken}/sendDocument`,
+          { method: "POST", body: uploadForm },
+        );
+      } catch {
+        return new Response(null, { status: 503 });
+      }
+      let uploadResult: {
+        ok?: boolean;
+        result?: {
+          message_id?: unknown;
+          chat?: { id?: unknown };
+          document?: { file_id?: unknown };
+        };
+      } | null = null;
+      try {
+        const parsed = (await uploadResponse.json()) as {
+          ok?: boolean;
+          result?: {
+            message_id?: unknown;
+            chat?: { id?: unknown };
+            document?: { file_id?: unknown };
+          };
+        };
+        uploadResult = parsed;
+      } catch {
+        uploadResult = null;
+      }
+      const messageId = Number(uploadResult?.result?.message_id);
+      const chatId = Number(uploadResult?.result?.chat?.id ?? archiveChatId);
+      const fileId = uploadResult?.result?.document?.file_id;
+      if (
+        !uploadResponse.ok ||
+        uploadResult?.ok !== true ||
+        !Number.isSafeInteger(messageId) ||
+        !Number.isSafeInteger(chatId) ||
+        typeof fileId !== "string" ||
+        fileId.length === 0
+      ) {
+        return new Response(null, { status: 503 });
+      }
+
+      const registered = await database.transaction(async (tx) => {
+        const locked = await tx.query<{ status: string; version: number | string }>(
+          "select status, version from orders where id = $1 for update",
+          [orderId],
+        );
+        const current = locked.rows[0];
+        if (!current) {
+          return 404;
+        }
+        if (current.status !== "in_progress" || Number(current.version) !== expectedVersion) {
+          return 409;
+        }
+        const versionRows = await tx.query<{ next_version: number | string }>(
+          "select coalesce(max(version), 0) + 1 as next_version from deliverables where order_id = $1",
+          [orderId],
+        );
+        const version = Number(versionRows.rows[0]?.next_version ?? 1);
+        await tx.query(
+          "insert into deliverables (id, order_id, version, package_name, checksum_sha256, archive_chat_id, archive_message_id, archive_file_id, created_at) values ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+          [randomUUID(), orderId, version, packageName, checksum, chatId, messageId, fileId, now()],
+        );
+        await tx.query(
+          "insert into audit_entries (manager, role, target, reason, created_at) values ($1, $2, $3, $4, $5)",
+          [manager.name, "fulfilment", orderId, `deliverable_registered:${packageName}:v${version}`, now()],
+        );
+        return { version };
+      });
+      if (typeof registered === "number") {
+        return new Response(null, { status: registered });
+      }
+      return Response.json(
+        {
+          outcome: "deliverable_registered",
+          deliverable: {
+            version: registered.version,
+            package_name: packageName,
+            checksum_sha256: checksum,
+            archive: {
+              chat_id: chatId,
+              message_id: messageId,
+              file_id: fileId,
+            },
+          },
+        },
+        { status: 201 },
+      );
+    } catch {
+      return new Response(null, { status: 503 });
+    }
+  };
+
   const handleDashboardRequest = async (request: Request): Promise<Response> => {
     const url = new URL(request.url);
 
@@ -2100,6 +2508,11 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
     const orderReject = url.pathname.match(/^\/managers\/orders\/([^/]+)\/reject$/);
     if (request.method === "POST" && orderReject) {
       return database ? handleRejectOrder(request, decodeURIComponent(orderReject[1])) : new Response(null, { status: 503 });
+    }
+
+    const orderDeliverables = url.pathname.match(/^\/managers\/orders\/([^/]+)\/deliverables$/);
+    if (request.method === "POST" && orderDeliverables) {
+      return database ? handleRegisterDeliverable(request, decodeURIComponent(orderDeliverables[1])) : new Response(null, { status: 503 });
     }
 
     const orderDetail = url.pathname.match(/^\/managers\/orders\/([^/]+)$/);
