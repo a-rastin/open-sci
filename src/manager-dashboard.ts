@@ -3873,6 +3873,13 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
         ) {
           return { status: 409 };
         }
+        const destinationRows = await tx.query(
+          "select 1 from customer_associations where customer_id = $1 and active = true limit 1",
+          [current.customer_id],
+        );
+        if (destinationRows.rows.length === 0) {
+          return { status: 409 };
+        }
         const versionRows = await tx.query<{ next_version: number | string }>(
           "select coalesce(max(version), 0) + 1 as next_version from deliverables where order_id = $1",
           [current.order_id],
