@@ -5529,6 +5529,20 @@ export function createPrivateDrfHandler({
               [revision.id],
             );
             const closed = withdrawn.rows[0];
+            const attempts = await tx.query<{ id: string }>(
+              "select id from settlement_attempts where subject = $1 and status = 'active' for update",
+              [`paid_revision:${revision.id}`],
+            );
+            for (const attempt of attempts.rows) {
+              await tx.query(
+                "update wallet_holds set status = 'released' where attempt_id = $1 and status = 'active'",
+                [attempt.id],
+              );
+              await tx.query(
+                "update settlement_attempts set status = 'invalidated' where id = $1",
+                [attempt.id],
+              );
+            }
             return {
               status: 200,
               outcome: "revision_request_withdrawn" as const,

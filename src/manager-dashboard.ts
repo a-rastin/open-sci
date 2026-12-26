@@ -3664,7 +3664,11 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
       (currentTime - session.lastActivityAt >= IDLE_TIMEOUT_MS ||
         currentTime - session.signedInAt >= ABSOLUTE_TIMEOUT_MS)
     ) {
-      if (action === "decline" && database) {
+      if (
+        action === "decline" &&
+        database &&
+        currentTime - session.signedInAt < ABSOLUTE_TIMEOUT_MS
+      ) {
         try {
           await ensureOrderAccessSchema();
           const rows = await database.query<{ status: string }>(
@@ -3674,12 +3678,20 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
           if (rows.rows[0] && rows.rows[0].status !== "open") {
             return new Response(null, { status: 409 });
           }
+          if (rows.rows[0] && rows.rows[0].status === "open") {
+            session.lastActivityAt = currentTime;
+          } else {
+            if (token) sessions.delete(token);
+            return new Response(null, { status: 401 });
+          }
         } catch {
-          // fall through to session expiry
+          if (token) sessions.delete(token);
+          return new Response(null, { status: 401 });
         }
+      } else {
+        if (token) sessions.delete(token);
+        return new Response(null, { status: 401 });
       }
-      if (token) sessions.delete(token);
-      return new Response(null, { status: 401 });
     }
     const manager = session
       ? managers.find((candidate) => candidate.name === session.name)
@@ -3749,6 +3761,20 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
             "update revision_requests set status = 'declined', reason = $2, confirmed_at = null, due_at = null where id = $1",
             [revisionRequestId, declineReason],
           );
+          const attempts = await tx.query<{ id: string }>(
+            "select id from settlement_attempts where subject = $1 and status = 'active' for update",
+            [`paid_revision:${revisionRequestId}`],
+          );
+          for (const attempt of attempts.rows) {
+            await tx.query(
+              "update wallet_holds set status = 'released' where attempt_id = $1 and status = 'active'",
+              [attempt.id],
+            );
+            await tx.query(
+              "update settlement_attempts set status = 'invalidated' where id = $1",
+              [attempt.id],
+            );
+          }
           await tx.query(
             "insert into audit_entries (manager, role, target, reason, created_at) values ($1, $2, $3, $4, $5)",
             [
