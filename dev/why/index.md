@@ -65,6 +65,7 @@ name: index
 
 ## M
 
+- [Manager operations](manager-operations.md) — permissioned and audited Manager reads, server-side redaction with independent statuses, fresh-TOTP price changes, and named-action field rejection
 - [Manager recovery](manager-recovery.md) — fresh TOTP, shared transfer guards, and redacted recovery audit
 
 ## N
