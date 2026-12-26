@@ -911,8 +911,10 @@ const SCHEMA = `
     outcome text not null,
     order_id text,
     payer_telegram_id bigint not null,
+    evidence jsonb,
     created_at timestamptz not null default now()
   );
+  alter table payment_events add column if not exists evidence jsonb;
   create table if not exists gift_codes (
     code text primary key,
     amount integer not null,
@@ -3547,8 +3549,17 @@ export function createPrivateDrfHandler({
             };
             if (attempt && !matchesCharge) {
               await tx.query(
-                "update payment_events set outcome = 'review_recorded' where telegram_charge_id = $1",
-                [chargeId],
+                "update payment_events set outcome = 'review_recorded', evidence = $2::jsonb where telegram_charge_id = $1",
+                [
+                  chargeId,
+                  JSON.stringify({
+                    telegram_charge_id: chargeId,
+                    amount: totalAmount,
+                    expected_amount: Number(attempt.amount),
+                    payer_telegram_id: actorId,
+                    expected_payer_telegram_id: Number(attempt.payer_telegram_id),
+                  }),
+                ],
               );
               return { status: 200, outcome: "review_recorded" };
             }

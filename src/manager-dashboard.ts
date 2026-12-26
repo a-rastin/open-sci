@@ -158,6 +158,16 @@ const REFUND_SCHEMA = `
   );
 `;
 
+const RECONCILIATION_SCHEMA = `
+  create table if not exists reconciliation_review_items (
+    id text primary key,
+    kind text not null,
+    status text not null,
+    evidence jsonb,
+    created_at timestamptz not null default now()
+  );
+`;
+
 export const createManagerDashboard = ({ managers, prices = [], files = [], database, now, botToken }: ManagerDashboardOptions) => {
   const sessions = new Map<string, { name: string; signedInAt: number; lastActivityAt: number }>();
   const failedSignIns = new Map<string, number>();
@@ -172,6 +182,9 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
   let refundSchemaReady: Promise<unknown> | undefined;
   const ensureRefundSchema = () =>
     (refundSchemaReady ??= database!.exec(REFUND_SCHEMA));
+  let reconciliationSchemaReady: Promise<unknown> | undefined;
+  const ensureReconciliationSchema = () =>
+    (reconciliationSchemaReady ??= database!.exec(RECONCILIATION_SCHEMA));
 
   const signIn = async (request: Request): Promise<Response> => {
     let name = "";
@@ -1178,6 +1191,62 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
     }
     session.lastActivityAt = currentTime;
 
+    if (request.method === "GET") {
+      if (!manager.permissions?.includes("commerce")) {
+        return new Response(null, { status: 403 });
+      }
+      try {
+        await ensureReconciliationSchema();
+        const chargeAttempts = await database!.query<{ id: string }>(
+          "select id from settlement_attempts where status = 'active'",
+        );
+        const mismatchedPayments = await database!.query<{
+          evidence: unknown;
+        }>(
+          "select evidence from payment_events where outcome = 'review_recorded'",
+        );
+        const mismatchedRefunds = await database!.query<{
+          evidence: unknown;
+        }>(
+          "select evidence from reconciliation_review_items where kind = 'refund_mismatch'",
+        );
+        const ambiguousRefunds = await database!.query<{
+          evidence: unknown;
+        }>("select evidence from refund_attempts where status = 'in_review'");
+        const reviewItems = [
+          ...chargeAttempts.rows.map(() => ({
+            kind: "charge_unconfirmed",
+            status: "in_review",
+            evidence: null,
+          })),
+          ...mismatchedPayments.rows.map((row) => ({
+            kind: "payment_mismatch",
+            status: "in_review",
+            evidence: row.evidence ?? { recorded: true },
+          })),
+          ...mismatchedRefunds.rows.map((row) => ({
+            kind: "refund_mismatch",
+            status: "in_review",
+            evidence: row.evidence ?? { recorded: true },
+          })),
+          ...ambiguousRefunds.rows.map((row) => ({
+            kind: "refund_ambiguous",
+            status: "in_review",
+            evidence: row.evidence ?? { recorded: true },
+          })),
+        ];
+        return Response.json(
+          {
+            outcome: "reconciliation_review_read",
+            review_items: reviewItems,
+          },
+          { status: 200 },
+        );
+      } catch {
+        return new Response(null, { status: 503 });
+      }
+    }
+
     const csrfCookie = readCookie(request, "manager_csrf");
     const csrfHeader = request.headers.get("x-csrf-token");
     if (!csrfCookie || !csrfHeader || !safeEqual(csrfCookie, csrfHeader)) {
@@ -1189,6 +1258,11 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
     }
 
     if (!botToken) {
+      return new Response(null, { status: 503 });
+    }
+    try {
+      await ensureReconciliationSchema();
+    } catch {
       return new Response(null, { status: 503 });
     }
 
@@ -1279,22 +1353,40 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
                  and rr.status = 'in_review'`,
               [entry.id, refundPayerId, entry.amount],
             );
-            if (matches.rows.length !== 1) {
+            if (matches.rows.length === 1) {
+              const match = matches.rows[0]!;
+              const evidence = {
+                source: "star_transactions",
+                amount: entry.amount,
+                matched: true,
+              };
+              await tx.query(
+                "update refund_attempts set status = 'confirmed', evidence = $2::jsonb where id = $1",
+                [match.id, JSON.stringify(evidence)],
+              );
+              await tx.query(
+                "update refund_requests set status = 'confirmed' where id = $1",
+                [match.refund_request_id],
+              );
               return;
             }
-            const match = matches.rows[0]!;
+            const mismatches = await tx.query<{ amount: number | string }>(
+              "select amount from refund_attempts where telegram_charge_id = $1 and payer_telegram_id = $2 and amount <> $3 limit 1",
+              [entry.id, refundPayerId, entry.amount],
+            );
+            if (mismatches.rows.length === 0) {
+              return;
+            }
             const evidence = {
               source: "star_transactions",
+              telegram_charge_id: entry.id,
               amount: entry.amount,
-              matched: true,
+              expected_amount: Number(mismatches.rows[0]!.amount),
+              payer_telegram_id: refundPayerId,
             };
             await tx.query(
-              "update refund_attempts set status = 'confirmed', evidence = $2::jsonb where id = $1",
-              [match.id, JSON.stringify(evidence)],
-            );
-            await tx.query(
-              "update refund_requests set status = 'confirmed' where id = $1",
-              [match.refund_request_id],
+              "insert into reconciliation_review_items (id, kind, status, evidence) values ($1, 'refund_mismatch', 'in_review', $2::jsonb) on conflict (id) do update set status = 'in_review', evidence = excluded.evidence",
+              [`refund_mismatch:${entry.id}`, JSON.stringify(evidence)],
             );
           });
         } catch {
@@ -1475,7 +1567,10 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
       return database ? handleGiftCodes(request) : new Response(null, { status: 503 });
     }
 
-    if (request.method === "POST" && url.pathname === "/managers/payment-reconciliation") {
+    if (
+      (request.method === "GET" || request.method === "POST") &&
+      url.pathname === "/managers/payment-reconciliation"
+    ) {
       return database ? handlePaymentReconciliation(request) : new Response(null, { status: 503 });
     }
 
