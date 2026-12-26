@@ -1760,6 +1760,10 @@ export function createPrivateDrfHandler({
             [pending.rows[0].new_telegram_id, customerId],
           );
           await tx.query(
+            "update referrals set referred_customer_id = $2 where referred_telegram_id = $1 and referred_customer_id is null and referrer_customer_id <> $2",
+            [pending.rows[0].new_telegram_id, customerId],
+          );
+          await tx.query(
             "update commerce_attempts set status = 'ineligible' where status = 'unpaid' and customer_id = $1 and payer_telegram_id = $2",
             [customerId, actorId],
           );
