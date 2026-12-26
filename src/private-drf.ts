@@ -1103,6 +1103,7 @@ const SCHEMA = `
   alter table revision_requests add column if not exists payment_status text not null default 'unpaid';
   alter table revision_requests add column if not exists confirmed_at timestamptz;
   alter table revision_requests add column if not exists due_at timestamptz;
+  alter table revision_requests add column if not exists reason text;
   create unique index if not exists revision_requests_open_unique on revision_requests(order_id) where status = 'open';
   create unique index if not exists revision_requests_free_unique on revision_requests(order_id) where kind = 'free' and status not in ('declined', 'withdrawn');
   create table if not exists revision_files (
@@ -5716,11 +5717,12 @@ export function createPrivateDrfHandler({
             payment_status: string;
             confirmed_at: Date | string | null;
             due_at: Date | string | null;
+            reason: string | null;
             file_id: string | null;
             file_content_type: string | null;
             file_byte_length: number | string | null;
           }>(
-            "select rr.id, rr.order_id, rr.status, rr.content, rr.content_version, rr.submitted_at, rr.kind, rr.fee_stars, rr.payment_status, rr.confirmed_at, rr.due_at, rf.id as file_id, rf.content_type as file_content_type, rf.byte_length as file_byte_length from revision_requests rr left join revision_files rf on rf.revision_request_id = rr.id where rr.order_id = $1 order by rr.submitted_at, rr.id",
+            "select rr.id, rr.order_id, rr.status, rr.content, rr.content_version, rr.submitted_at, rr.kind, rr.fee_stars, rr.payment_status, rr.confirmed_at, rr.due_at, rr.reason, rf.id as file_id, rf.content_type as file_content_type, rf.byte_length as file_byte_length from revision_requests rr left join revision_files rf on rf.revision_request_id = rr.id where rr.order_id = $1 order by rr.submitted_at, rr.id",
             [orderId],
           );
           return rows.rows.map((row) => ({
@@ -5741,6 +5743,7 @@ export function createPrivateDrfHandler({
               row.due_at == null
                 ? null
                 : new Date(row.due_at).toISOString(),
+            reason: row.reason ?? null,
             ...(row.file_id != null
               ? {
                   file: {

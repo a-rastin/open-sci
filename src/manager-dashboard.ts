@@ -253,6 +253,7 @@ const ORDER_ACCESS_SCHEMA = `
   alter table revision_requests add column if not exists payment_status text not null default 'unpaid';
   alter table revision_requests add column if not exists confirmed_at timestamptz;
   alter table revision_requests add column if not exists due_at timestamptz;
+  alter table revision_requests add column if not exists reason text;
   create table if not exists revision_files (
     id text primary key,
     revision_request_id text not null references revision_requests(id),
@@ -1089,11 +1090,12 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
         payment_status: string;
         confirmed_at: Date | string | null;
         due_at: Date | string | null;
+        reason: string | null;
         file_id: string | null;
         file_content_type: string | null;
         file_byte_length: number | string | null;
       }>(
-        "select rr.id, rr.order_id, rr.status, rr.content, rr.content_version, rr.submitted_at, rr.kind, rr.fee_stars, rr.payment_status, rr.confirmed_at, rr.due_at, rf.id as file_id, rf.content_type as file_content_type, rf.byte_length as file_byte_length from revision_requests rr left join revision_files rf on rf.revision_request_id = rr.id where rr.order_id = $1 order by rr.submitted_at, rr.id",
+        "select rr.id, rr.order_id, rr.status, rr.content, rr.content_version, rr.submitted_at, rr.kind, rr.fee_stars, rr.payment_status, rr.confirmed_at, rr.due_at, rr.reason, rf.id as file_id, rf.content_type as file_content_type, rf.byte_length as file_byte_length from revision_requests rr left join revision_files rf on rf.revision_request_id = rr.id where rr.order_id = $1 order by rr.submitted_at, rr.id",
         [orderId],
       );
       await database.query(
@@ -1167,6 +1169,7 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
               revision.due_at == null
                 ? null
                 : new Date(revision.due_at).toISOString(),
+            reason: revision.reason ?? null,
             ...(revision.file_id != null
               ? {
                   file: {
@@ -3651,7 +3654,7 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
   const handleRevisionRequestAction = async (
     request: Request,
     revisionRequestId: string,
-    action: "review" | "confirm",
+    action: "review" | "confirm" | "decline",
   ): Promise<Response> => {
     const token = readCookie(request, "manager_session");
     const session = token ? sessions.get(token) : undefined;
@@ -3661,6 +3664,20 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
       (currentTime - session.lastActivityAt >= IDLE_TIMEOUT_MS ||
         currentTime - session.signedInAt >= ABSOLUTE_TIMEOUT_MS)
     ) {
+      if (action === "decline" && database) {
+        try {
+          await ensureOrderAccessSchema();
+          const rows = await database.query<{ status: string }>(
+            "select status from revision_requests where id = $1",
+            [revisionRequestId],
+          );
+          if (rows.rows[0] && rows.rows[0].status !== "open") {
+            return new Response(null, { status: 409 });
+          }
+        } catch {
+          // fall through to session expiry
+        }
+      }
       if (token) sessions.delete(token);
       return new Response(null, { status: 401 });
     }
@@ -3698,6 +3715,10 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
     if (!Number.isSafeInteger(contentVersion)) {
       return new Response(null, { status: 422 });
     }
+    const declineReason = String(form.get("reason") ?? "").trim();
+    if (action === "decline" && declineReason.length === 0) {
+      return new Response(null, { status: 422 });
+    }
 
     try {
       await ensureOrderAccessSchema();
@@ -3722,6 +3743,23 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
         }
         if (Number(revision.content_version) !== contentVersion) {
           return { status: 409 };
+        }
+        if (action === "decline") {
+          await tx.query(
+            "update revision_requests set status = 'declined', reason = $2, confirmed_at = null, due_at = null where id = $1",
+            [revisionRequestId, declineReason],
+          );
+          await tx.query(
+            "insert into audit_entries (manager, role, target, reason, created_at) values ($1, $2, $3, $4, $5)",
+            [
+              manager.name,
+              "fulfilment",
+              `revision_decline:${revisionRequestId}`,
+              `revision_request_declined: ${declineReason}`,
+              now(),
+            ],
+          );
+          return { status: 200, outcome: "revision_request_declined" };
         }
         if (action === "review") {
           await tx.query(
@@ -3828,13 +3866,13 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
       return database ? handleOrderDetail(request, decodeURIComponent(orderDetail[1])) : new Response(null, { status: 503 });
     }
 
-    const revisionAction = url.pathname.match(/^\/managers\/revision-requests\/([^/]+)\/(review|confirm)$/);
+    const revisionAction = url.pathname.match(/^\/managers\/revision-requests\/([^/]+)\/(review|confirm|decline)$/);
     if (request.method === "POST" && revisionAction) {
       return database
         ? handleRevisionRequestAction(
             request,
             decodeURIComponent(revisionAction[1]),
-            revisionAction[2] as "review" | "confirm",
+            revisionAction[2] as "review" | "confirm" | "decline",
           )
         : new Response(null, { status: 503 });
     }
