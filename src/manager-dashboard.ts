@@ -3011,25 +3011,39 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
           if (Number(order.version) !== expectedVersion) {
             return { status: 409, workId: "" };
           }
-          if (order.status !== "awaiting_delivery" || order.selected_deliverable_version == null) {
-            return { status: 409, workId: "" };
-          }
-          const installmentRows = await tx.query<{ kind: string; status: string }>(
-            "select kind, status from installment_payments where order_id = $1",
+          const revisionRows = await tx.query<{
+            id: string;
+            archive_file_id: string | null;
+          }>(
+            "select rr.id, d.archive_file_id from revision_requests rr join deliverables d on d.order_id = rr.order_id and d.revision_request_id = rr.id where rr.order_id = $1 and rr.status = 'confirmed' order by d.version desc limit 1",
             [orderId],
           );
-          const settledKinds = new Set(
-            installmentRows.rows.filter((row) => row.status === "settled").map((row) => row.kind),
-          );
-          if (!settledKinds.has("deposit") || !settledKinds.has("final_payment")) {
-            return { status: 409, workId: "" };
-          }
-          const deliverableRows = await tx.query<{ id: string }>(
-            "select id from deliverables where order_id = $1 and version = $2 and coalesce(archive_file_id, '') <> ''",
-            [orderId, order.selected_deliverable_version],
-          );
-          if (deliverableRows.rows.length === 0) {
-            return { status: 409, workId: "" };
+          const revision = revisionRows.rows[0];
+          if (revision) {
+            if (!revision.archive_file_id) {
+              return { status: 409, workId: "" };
+            }
+          } else {
+            if (order.status !== "awaiting_delivery" || order.selected_deliverable_version == null) {
+              return { status: 409, workId: "" };
+            }
+            const installmentRows = await tx.query<{ kind: string; status: string }>(
+              "select kind, status from installment_payments where order_id = $1",
+              [orderId],
+            );
+            const settledKinds = new Set(
+              installmentRows.rows.filter((row) => row.status === "settled").map((row) => row.kind),
+            );
+            if (!settledKinds.has("deposit") || !settledKinds.has("final_payment")) {
+              return { status: 409, workId: "" };
+            }
+            const deliverableRows = await tx.query<{ id: string }>(
+              "select id from deliverables where order_id = $1 and version = $2 and coalesce(archive_file_id, '') <> ''",
+              [orderId, order.selected_deliverable_version],
+            );
+            if (deliverableRows.rows.length === 0) {
+              return { status: 409, workId: "" };
+            }
           }
           const associationRows = await tx.query<{ telegram_id: number | string }>(
             "select telegram_id from customer_associations where customer_id = $1 and active = true limit 1",
@@ -3040,17 +3054,24 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
             return { status: 409, workId: "" };
           }
           const blockingRows = await tx.query<{ id: string }>(
-            "select id from work_items where order_id = $1 and kind = 'delivery' and status in ('pending', 'in_progress', 'review') limit 1",
+            "select id from work_items where order_id = $1 and kind in ('delivery', 'revision_delivery') and status in ('pending', 'in_progress', 'review') limit 1",
             [orderId],
           );
           if (blockingRows.rows.length > 0) {
             return { status: 409, workId: "" };
           }
           const workId = randomUUID();
-          await tx.query(
-            "insert into work_items (id, kind, customer_id, order_id) values ($1, 'delivery', $2, $3)",
-            [workId, order.customer_id, orderId],
-          );
+          if (revision) {
+            await tx.query(
+              "insert into work_items (id, kind, customer_id, order_id, revision_request_id) values ($1, 'revision_delivery', $2, $3, $4)",
+              [workId, order.customer_id, orderId, revision.id],
+            );
+          } else {
+            await tx.query(
+              "insert into work_items (id, kind, customer_id, order_id) values ($1, 'delivery', $2, $3)",
+              [workId, order.customer_id, orderId],
+            );
+          }
           await tx.query(
             "update orders set version = version + 1 where id = $1 and version = $2",
             [orderId, expectedVersion],
