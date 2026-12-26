@@ -84,21 +84,25 @@ const parseJsonValue = (value: unknown): unknown => {
   return typeof value === "string" ? JSON.parse(value) : value;
 };
 
-const draftView = (row: OrderDraftRow) => ({
-  id: row.id,
-  customer_id: row.customer_id,
-  service: row.service,
-  version: Number(row.version),
-  step: row.step,
-  started_at: new Date(row.started_at).toISOString(),
-  expires_at: new Date(row.expires_at).toISOString(),
-  answers:
-    typeof row.answers === "string"
-      ? (JSON.parse(row.answers) as Record<string, unknown>)
-      : (row.answers ?? {}),
-  offer: parseJsonValue(row.offer),
-  quote: parseJsonValue(row.quote),
-});
+const draftView = (row: OrderDraftRow) => {
+  const offer = parseJsonValue(row.offer);
+  const quote = parseJsonValue(row.quote);
+  return {
+    id: row.id,
+    customer_id: row.customer_id,
+    service: row.service,
+    version: Number(row.version),
+    step: row.step,
+    started_at: new Date(row.started_at).toISOString(),
+    expires_at: new Date(row.expires_at).toISOString(),
+    answers:
+      typeof row.answers === "string"
+        ? (JSON.parse(row.answers) as Record<string, unknown>)
+        : (row.answers ?? {}),
+    ...(offer != null ? { offer } : {}),
+    ...(quote != null ? { quote } : {}),
+  };
+};
 
 type OfferTerms = {
   standard: { total: number; delivery_days: number };
@@ -358,9 +362,30 @@ const validateSourceFile = (
     bytes[2] === 0x4c &&
     bytes[3] === 0x32
   ) {
-    return SAV_MIME;
+    return isValidSav(bytes) ? SAV_MIME : null;
   }
   return validateCsv(bytes) ? "text/csv" : null;
+};
+
+const isValidSav = (bytes: Uint8Array): boolean => {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const littleLayout = view.getInt32(64, true);
+  const bigLayout = view.getInt32(64, false);
+  let littleEndian: boolean;
+  if (littleLayout === 2 || littleLayout === 3) {
+    littleEndian = true;
+  } else if (bigLayout === 2 || bigLayout === 3) {
+    littleEndian = false;
+  } else {
+    return false;
+  }
+  const compression = view.getInt32(72, littleEndian);
+  const nominalCaseSize = view.getInt32(68, littleEndian);
+  return (
+    nominalCaseSize > 0 &&
+    compression >= 0 &&
+    compression <= 3
+  );
 };
 
 const readZipU16 = (bytes: Uint8Array, offset: number): number =>
