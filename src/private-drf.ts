@@ -381,11 +381,16 @@ const isValidSav = (bytes: Uint8Array): boolean => {
   }
   const compression = view.getInt32(72, littleEndian);
   const nominalCaseSize = view.getInt32(68, littleEndian);
-  return (
-    nominalCaseSize > 0 &&
-    compression >= 0 &&
-    compression <= 3
-  );
+  if (
+    nominalCaseSize <= 0 ||
+    compression < 0 ||
+    compression > 3 ||
+    bytes.byteLength <= 176 ||
+    view.getInt32(176, littleEndian) !== 2
+  ) {
+    return false;
+  }
+  return true;
 };
 
 const readZipU16 = (bytes: Uint8Array, offset: number): number =>
