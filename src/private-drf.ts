@@ -5077,6 +5077,13 @@ export function createPrivateDrfHandler({
           if (!order.first_delivered_at) {
             return { status: 409, outcome: "order_not_delivered" as const };
           }
+          const openRequest = await tx.query(
+            "select 1 from revision_requests where order_id = $1 and status = 'open' limit 1",
+            [order.id],
+          );
+          if (openRequest.rows.length > 0) {
+            return { status: 409, outcome: "conflict" as const };
+          }
           const submittedAt = now();
           const deliveredAt = new Date(order.first_delivered_at);
           const closesAt = order.free_revision_closes_at

@@ -1069,8 +1069,10 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
         content: string;
         content_version: number | string;
         submitted_at: Date | string;
+        kind: string;
+        fee_stars: number | string;
       }>(
-        "select id, order_id, status, content, content_version, submitted_at from revision_requests where order_id = $1 order by submitted_at, id",
+        "select id, order_id, status, content, content_version, submitted_at, kind, fee_stars from revision_requests where order_id = $1 order by submitted_at, id",
         [orderId],
       );
       await database.query(
@@ -1133,6 +1135,8 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
             content: revision.content,
             content_version: Number(revision.content_version),
             submitted_at: new Date(revision.submitted_at).toISOString(),
+            kind: revision.kind,
+            fee_stars: Number(revision.fee_stars),
           })),
           cancellation: order.cancellation_decision
             ? {
