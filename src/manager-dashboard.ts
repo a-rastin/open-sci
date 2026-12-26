@@ -4180,8 +4180,69 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
     }
   };
 
+  const handleCustomerView = async (request: Request, customerId: string): Promise<Response> => {
+    const token = readCookie(request, "manager_session");
+    const session = token ? sessions.get(token) : undefined;
+    const currentTime = now().getTime();
+    if (
+      session &&
+      (currentTime - session.lastActivityAt >= IDLE_TIMEOUT_MS || currentTime - session.signedInAt >= ABSOLUTE_TIMEOUT_MS)
+    ) {
+      if (token) sessions.delete(token);
+      return new Response(null, { status: 401 });
+    }
+    const manager = session ? managers.find((candidate) => candidate.name === session.name) : undefined;
+    if (!manager) {
+      return new Response(null, { status: 401 });
+    }
+    session.lastActivityAt = currentTime;
+
+    if (!manager.permissions?.includes("customer-access")) {
+      return new Response(null, { status: 403 });
+    }
+    if (!database) {
+      return new Response(null, { status: 503 });
+    }
+
+    try {
+      await ensureOrderAccessSchema();
+      const customerRows = await database.query<{ id: string }>(
+        "select id from customers where id = $1",
+        [customerId],
+      );
+      if (customerRows.rows.length === 0) {
+        return new Response(null, { status: 404 });
+      }
+      const orderRows = await database.query<{ id: string; status: string }>(
+        "select id, status from orders where customer_id = $1 order by created_at, id",
+        [customerId],
+      );
+      await database.query(
+        "insert into audit_entries (manager, role, target, reason, created_at) values ($1, $2, $3, $4, $5)",
+        [manager.name, "customer-access", `customer:${customerId}`, "customer_view_read", now()],
+      );
+      return Response.json({
+        outcome: "customer_view_read",
+        customer: {
+          id: customerId,
+          orders: orderRows.rows.map((order) => ({
+            id: order.id,
+            status: order.status,
+          })),
+        },
+      });
+    } catch {
+      return new Response(null, { status: 503 });
+    }
+  };
+
   const handleDashboardRequest = async (request: Request): Promise<Response> => {
     const url = new URL(request.url);
+
+    const customerView = url.pathname.match(/^\/managers\/customers\/([^/]+)$/);
+    if (request.method === "GET" && customerView) {
+      return database ? handleCustomerView(request, decodeURIComponent(customerView[1])) : new Response(null, { status: 503 });
+    }
 
     const orderFile = url.pathname.match(/^\/managers\/orders\/([^/]+)\/files\/([^/]+)$/);
     if (request.method === "GET" && orderFile) {
