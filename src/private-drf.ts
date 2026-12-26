@@ -3087,6 +3087,40 @@ export function createPrivateDrfHandler({
               );
               return { status: 200, outcome: "settled" };
             }
+            if (attempt.subject.startsWith("final_payment:")) {
+              const orderId = attempt.subject.slice("final_payment:".length);
+              const order = await tx.query(
+                "select 1 from orders where id = $1 and customer_id = $2",
+                [orderId, attempt.customer_id],
+              );
+              if (order.rows.length === 0) {
+                return markInapplicable();
+              }
+              await tx.query(
+                "update installment_payments set status = 'settled' where order_id = $1 and kind = 'final_payment' and status = 'outstanding'",
+                [orderId],
+              );
+              await tx.query(
+                "update settlement_attempts set status = 'settled' where id = $1",
+                [attempt.id],
+              );
+              await tx.query(
+                "update payment_events set outcome = 'settled' where telegram_charge_id = $1",
+                [chargeId],
+              );
+              return { status: 200, outcome: "settled" };
+            }
+            if (attempt.subject.startsWith("paid_revision:")) {
+              await tx.query(
+                "update settlement_attempts set status = 'settled' where id = $1",
+                [attempt.id],
+              );
+              await tx.query(
+                "update payment_events set outcome = 'settled' where telegram_charge_id = $1",
+                [chargeId],
+              );
+              return { status: 200, outcome: "settled" };
+            }
             if (attempt.subject !== `deposit:${attempt.draft_id}`) {
               return markInapplicable();
             }
