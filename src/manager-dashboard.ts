@@ -3109,15 +3109,22 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
         if (Number(order.version) !== expectedVersion) {
           return 409;
         }
-        const ambiguousWork = await tx.query<{ id: string }>(
-          "select id from work_items where order_id = $1 and kind = 'delivery' and status in ('review', 'in_progress')",
+        const ambiguousWork = await tx.query<{
+          id: string;
+          kind: string;
+          revision_request_id: string | null;
+        }>(
+          "select id, kind, revision_request_id from work_items where order_id = $1 and kind in ('delivery', 'revision_delivery') and status in ('review', 'in_progress')",
           [orderId],
         );
         if (ambiguousWork.rows.length === 0) {
           return 409;
         }
+        const revisionWork = ambiguousWork.rows.find(
+          (row) => row.kind === "revision_delivery",
+        );
         if (deliveredEvidence) {
-          if (order.status !== "awaiting_delivery") {
+          if (!revisionWork && order.status !== "awaiting_delivery") {
             return 409;
           }
           const attemptRows = await tx.query<{
@@ -3125,7 +3132,7 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
             destination_chat_id: number | string;
             archive_file_id: string;
           }>(
-            "select id, destination_chat_id, archive_file_id from delivery_attempts where status in ('review', 'in_flight') and work_id in (select id from work_items where order_id = $1 and kind = 'delivery' and status in ('review', 'in_progress'))",
+            "select id, destination_chat_id, archive_file_id from delivery_attempts where status in ('review', 'in_flight') and work_id in (select id from work_items where order_id = $1 and kind in ('delivery', 'revision_delivery') and status in ('review', 'in_progress'))",
             [orderId],
           );
           const attempt = attemptRows.rows[0];
@@ -3139,27 +3146,44 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
             return 422;
           }
           await tx.query(
-            "update delivery_attempts set status = 'succeeded', telegram_message_id = $2, evidence = $3::jsonb where status in ('review', 'in_flight') and work_id in (select id from work_items where order_id = $1 and kind = 'delivery' and status in ('review', 'in_progress'))",
+            "update delivery_attempts set status = 'succeeded', telegram_message_id = $2, evidence = $3::jsonb where status in ('review', 'in_flight') and work_id in (select id from work_items where order_id = $1 and kind in ('delivery', 'revision_delivery') and status in ('review', 'in_progress'))",
             [orderId, Number(deliveredEvidence.message_id), JSON.stringify(deliveredEvidence)],
           );
           await tx.query(
-            "update work_items set status = 'completed' where order_id = $1 and kind = 'delivery' and status in ('review', 'in_progress')",
+            "update work_items set status = 'completed' where order_id = $1 and kind in ('delivery', 'revision_delivery') and status in ('review', 'in_progress')",
             [orderId],
           );
-          const deliveredAt = now();
-          const closesAt = addOneTehranMonth(deliveredAt);
-          await tx.query(
-            "update orders set status = 'delivered', version = version + 1, first_delivered_at = coalesce(first_delivered_at, $2), free_revision_closes_at = coalesce(free_revision_closes_at, $3) where id = $1 and version = $4",
-            [orderId, deliveredAt, closesAt, expectedVersion],
-          );
-          await grantReferralReward(tx, orderId, deliveredAt);
+          if (revisionWork) {
+            if (!revisionWork.revision_request_id) {
+              return 409;
+            }
+            const updatedRevision = await tx.query<{ id: string }>(
+              "update revision_requests set status = 'delivered' where id = $1 and order_id = $2 and status = 'confirmed' returning id",
+              [revisionWork.revision_request_id, orderId],
+            );
+            if (updatedRevision.rows.length === 0) {
+              return 409;
+            }
+            await tx.query(
+              "update orders set version = version + 1 where id = $1 and version = $2",
+              [orderId, expectedVersion],
+            );
+          } else {
+            const deliveredAt = now();
+            const closesAt = addOneTehranMonth(deliveredAt);
+            await tx.query(
+              "update orders set status = 'delivered', version = version + 1, first_delivered_at = coalesce(first_delivered_at, $2), free_revision_closes_at = coalesce(free_revision_closes_at, $3) where id = $1 and version = $4",
+              [orderId, deliveredAt, closesAt, expectedVersion],
+            );
+            await grantReferralReward(tx, orderId, deliveredAt);
+          }
         } else {
           await tx.query(
-            "update delivery_attempts set status = 'failed' where status in ('review', 'in_flight') and work_id in (select id from work_items where order_id = $1 and kind = 'delivery' and status in ('review', 'in_progress'))",
+            "update delivery_attempts set status = 'failed' where status in ('review', 'in_flight') and work_id in (select id from work_items where order_id = $1 and kind in ('delivery', 'revision_delivery') and status in ('review', 'in_progress'))",
             [orderId],
           );
           await tx.query(
-            "update work_items set status = 'failed' where order_id = $1 and kind = 'delivery' and status in ('review', 'in_progress')",
+            "update work_items set status = 'failed' where order_id = $1 and kind in ('delivery', 'revision_delivery') and status in ('review', 'in_progress')",
             [orderId],
           );
           await tx.query(
