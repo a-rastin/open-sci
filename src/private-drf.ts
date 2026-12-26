@@ -174,6 +174,7 @@ const THESIS_PROPOSAL_STEPS = [
   "supervisor",
   "advisor",
   "extra_details",
+  "gift_code",
   "price_offer",
 ] as const;
 
@@ -184,12 +185,14 @@ const RESEARCH_PROJECT_PROPOSAL_STEPS = [
   "lead_researcher",
   "other_researchers",
   "extra_details",
+  "gift_code",
   "price_offer",
 ] as const;
 
 const ARTICLE_WRITING_STEPS = [
   "source_document",
   "extra_details",
+  "gift_code",
   "price_offer",
 ] as const;
 
@@ -197,6 +200,7 @@ const EDITING_STEPS = [
   "source_document",
   "comments",
   "extra_details",
+  "gift_code",
   "price_offer",
 ] as const;
 
@@ -639,6 +643,7 @@ const OPTIONAL_ANSWER_STEPS = new Set([
   "advisor",
   "other_researchers",
   "extra_details",
+  "gift_code",
 ]);
 
 const validateAnswer = (

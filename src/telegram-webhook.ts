@@ -455,6 +455,10 @@ export function createTelegramWebhookHandler({
           text: "توضیحات اضافه خود را وارد کنید",
           skipLabel: "بدون توضیحات",
         },
+        gift_code: {
+          text: "کد هدیه دارید؟ در صورت داشتن، کد هدیه خود را وارد کنید.",
+          skipLabel: "بدون کد هدیه",
+        },
         price_offer: { text: "پیشنهاد قیمت برای شما آماده است." },
       };
       const prompt = prompts[step];
