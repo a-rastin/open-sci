@@ -33,6 +33,8 @@ type VerifyContactBody = {
   contact?: { user_id?: unknown; phone_number?: unknown };
   approval_token?: unknown;
   attempt_id?: unknown;
+  query_id?: unknown;
+  member?: unknown;
   currency?: unknown;
   total_amount?: unknown;
   forwarded?: unknown;
@@ -837,6 +839,13 @@ const SCHEMA = `
     created_at timestamptz not null default now()
   );
   create unique index if not exists settlement_attempts_active_subject on settlement_attempts(subject) where status = 'active';
+  create table if not exists pre_checkout_decisions (
+    query_id text primary key,
+    attempt_id text not null,
+    approved boolean not null,
+    created_at timestamptz not null default now()
+  );
+  create unique index if not exists pre_checkout_decisions_approved_attempt on pre_checkout_decisions(attempt_id) where approved = true;
 `;
 
 const conflictResult: MutationResult = {
@@ -2130,6 +2139,8 @@ export function createPrivateDrfHandler({
         body.action !== "pre-checkout-eligibility" ||
         typeof actorId !== "number" ||
         !Number.isSafeInteger(actorId) ||
+        typeof body.query_id !== "string" ||
+        body.query_id.length === 0 ||
         typeof body.attempt_id !== "string" ||
         body.attempt_id.length === 0 ||
         body.currency !== "XTR" ||
@@ -2139,14 +2150,75 @@ export function createPrivateDrfHandler({
       ) {
         return Response.json({ outcome: "invalid_request" }, { status: 422 });
       }
+      const queryId = body.query_id;
+      const payload = body.attempt_id;
+      const amount = body.total_amount;
+      const member = body.member === true;
       try {
         await ensureSchema();
-        const eligible = await database.query(
-          "select 1 from commerce_attempts a join customer_associations ca on ca.customer_id = a.customer_id and ca.telegram_id = $2 and ca.active = true where a.id = $1 and a.status = 'unpaid' and a.payer_telegram_id = $2",
-          [body.attempt_id, actorId],
-        );
+        const approved = await database.transaction(async (tx) => {
+          const existing = await tx.query<{ attempt_id: string; approved: boolean }>(
+            "select attempt_id, approved from pre_checkout_decisions where query_id = $1",
+            [queryId],
+          );
+          if (existing.rows.length > 0) {
+            return existing.rows[0].attempt_id === payload && existing.rows[0].approved;
+          }
+          const alreadyApproved = await tx.query(
+            "select 1 from pre_checkout_decisions where attempt_id = $1 and approved = true",
+            [payload],
+          );
+          let eligible = false;
+          if (member && alreadyApproved.rows.length === 0) {
+            const settlement = await tx.query<{
+              customer_id: string;
+              draft_id: string;
+              payer_telegram_id: number | string;
+              funding: string;
+              amount: number | string;
+              status: string;
+              created_at: Date | string;
+            }>(
+              "select customer_id, draft_id, payer_telegram_id, funding, amount, status, created_at from settlement_attempts where payload_token = $1",
+              [payload],
+            );
+            if (settlement.rows.length > 0) {
+              const row = settlement.rows[0];
+              const nowMs = now().getTime();
+              const createdAt = new Date(row.created_at).getTime();
+              const association = await tx.query(
+                "select 1 from customer_associations where customer_id = $1 and telegram_id = $2 and active = true",
+                [row.customer_id, actorId],
+              );
+              const draft = await tx.query<{ expires_at: Date | string }>(
+                "select expires_at from order_drafts where id = $1 and customer_id = $2",
+                [row.draft_id, row.customer_id],
+              );
+              eligible =
+                row.status === "active" &&
+                row.funding === "xtr" &&
+                Number(row.payer_telegram_id) === actorId &&
+                Number(row.amount) === amount &&
+                association.rows.length > 0 &&
+                draft.rows.length > 0 &&
+                nowMs <= createdAt + 15 * 60 * 1000 &&
+                nowMs < new Date(draft.rows[0].expires_at).getTime();
+            } else {
+              const commerce = await tx.query(
+                "select 1 from commerce_attempts a join customer_associations ca on ca.customer_id = a.customer_id and ca.telegram_id = $2 and ca.active = true where a.id = $1 and a.status = 'unpaid' and a.payer_telegram_id = $2",
+                [payload, actorId],
+              );
+              eligible = commerce.rows.length > 0;
+            }
+          }
+          await tx.query(
+            "insert into pre_checkout_decisions (query_id, attempt_id, approved, created_at) values ($1, $2, $3, $4)",
+            [queryId, payload, eligible, now()],
+          );
+          return eligible;
+        });
         return Response.json(
-          { outcome: eligible.rows.length > 0 ? "eligible" : "ineligible" },
+          { outcome: approved ? "eligible" : "ineligible" },
           { status: 200 },
         );
       } catch {
@@ -2442,7 +2514,7 @@ export function createPrivateDrfHandler({
               prices: [{ label: "بیعانه", amount: deposit }],
             };
             await tx.query(
-              "insert into settlement_attempts (id, customer_id, draft_id, subject, payer_telegram_id, funding, amount, payload_token, invoice) values ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb)",
+              "insert into settlement_attempts (id, customer_id, draft_id, subject, payer_telegram_id, funding, amount, payload_token, invoice, created_at) values ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10)",
               [
                 attemptId,
                 customerId,
@@ -2453,6 +2525,7 @@ export function createPrivateDrfHandler({
                 deposit,
                 payloadToken,
                 JSON.stringify(invoice),
+                now(),
               ],
             );
             await tx.query(

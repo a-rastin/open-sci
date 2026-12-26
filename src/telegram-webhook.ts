@@ -182,9 +182,9 @@ export function createTelegramWebhookHandler({
         preCheckoutQuery.total_amount > 0 &&
         publicChannelId &&
         privateDrfBaseUrl &&
-        workloadCredential &&
-        (await isMemberOfPublicChannel(actorId, 4_000))
+        workloadCredential
       ) {
+        const member = await isMemberOfPublicChannel(actorId, 4_000);
         try {
           const response = await fetch(
             `${privateDrfBaseUrl}/private/v1/customer-identity/pre-checkout-eligibility`,
@@ -196,10 +196,12 @@ export function createTelegramWebhookHandler({
               },
               body: JSON.stringify({
                 action: "pre-checkout-eligibility",
+                query_id: queryId,
                 actor: { telegram_id: actorId },
                 attempt_id: payload,
                 currency: preCheckoutQuery.currency,
                 total_amount: preCheckoutQuery.total_amount,
+                member,
               }),
               signal: AbortSignal.timeout(4_000),
             },
