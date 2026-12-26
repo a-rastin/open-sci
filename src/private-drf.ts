@@ -1072,6 +1072,7 @@ export function createPrivateDrfHandler({
         url.pathname !== "/private/v1/customer-identity/resolve-destination" &&
         url.pathname !== "/private/v1/customer-identity/pre-checkout-eligibility" &&
         url.pathname !== "/private/v1/payments/start-settlement" &&
+        url.pathname !== "/private/v1/payments/checkout" &&
         url.pathname !== "/private/v1/payments/events" &&
         url.pathname !== "/private/v1/wallet" &&
         url.pathname !== "/private/v1/work/sweep")
@@ -2674,6 +2675,113 @@ export function createPrivateDrfHandler({
         }
         if (result.status === 403) {
           return Response.json({ outcome: "forbidden" }, { status: 403 });
+        }
+        return Response.json({ outcome: "conflict" }, { status: 409 });
+      } catch {
+        return Response.json({ outcome: "dependency_unavailable" }, { status: 503 });
+      }
+    }
+
+    if (url.pathname === "/private/v1/payments/checkout") {
+      let body: VerifyContactBody;
+      try {
+        body = (await request.json()) as VerifyContactBody;
+      } catch {
+        return Response.json({ outcome: "invalid_request" }, { status: 422 });
+      }
+      const actorId = body.actor?.telegram_id;
+      const draftId = body.draft_id;
+      const version = body.version;
+      const funding = body.funding;
+      if (
+        body.action !== "propose-checkout" ||
+        typeof actorId !== "number" ||
+        !Number.isSafeInteger(actorId) ||
+        body.chat?.type !== "private" ||
+        body.chat?.id !== actorId ||
+        typeof body.update_id !== "number" ||
+        !Number.isSafeInteger(body.update_id) ||
+        typeof draftId !== "string" ||
+        draftId.length === 0 ||
+        typeof version !== "number" ||
+        !Number.isSafeInteger(version) ||
+        (funding !== "xtr" && funding !== "wallet")
+      ) {
+        return Response.json({ outcome: "invalid_request" }, { status: 422 });
+      }
+      try {
+        await ensureSchema();
+        const result = await database.transaction(async (tx) => {
+          const association = await tx.query<{ customer_id: string }>(
+            "select customer_id from customer_associations where telegram_id = $1 and active = true",
+            [actorId],
+          );
+          if (association.rows.length === 0) {
+            return { status: 403, outcome: "forbidden" };
+          }
+          const customerId = association.rows[0].customer_id;
+          const draft = await tx.query<OrderDraftRow>(
+            "select id, customer_id, service, version, step, started_at, expires_at, answers, offer, quote from order_drafts where id = $1",
+            [draftId],
+          );
+          const row = draft.rows[0];
+          if (!row || row.customer_id !== customerId) {
+            return { status: 404, outcome: "not_found" };
+          }
+          if (now().getTime() >= new Date(row.expires_at).getTime()) {
+            return { status: 409, outcome: "draft_expired" };
+          }
+          if (Number(row.version) !== version) {
+            return { status: 409, outcome: "stale_version" };
+          }
+          const quote = parseJsonValue(row.quote) as {
+            deposit_amount?: unknown;
+          } | null;
+          const deposit = quote?.deposit_amount;
+          if (
+            typeof deposit !== "number" ||
+            !Number.isSafeInteger(deposit) ||
+            deposit <= 0
+          ) {
+            return { status: 422, outcome: "invalid_quote" };
+          }
+          const balance = await tx.query<{ spendable: number | string }>(
+            "select coalesce(sum(amount), 0)::int as spendable from wallet_grants where customer_id = $1",
+            [customerId],
+          );
+          const spendable = Number(balance.rows[0]?.spendable ?? 0);
+          const walletAmount =
+            funding === "wallet" ? Math.min(spendable, deposit) : 0;
+          const split = {
+            draft_id: draftId,
+            funding,
+            amount_due: deposit,
+            spendable_stars: spendable,
+            wallet_amount: walletAmount,
+            xtr_amount: deposit - walletAmount,
+          };
+          return { status: 200, outcome: "checkout_proposed", split };
+        });
+        if ("split" in result && result.split) {
+          return Response.json(
+            { outcome: "checkout_proposed", split: result.split },
+            { status: 200 },
+          );
+        }
+        if (result.status === 403) {
+          return Response.json({ outcome: "forbidden" }, { status: 403 });
+        }
+        if (result.status === 404) {
+          return Response.json({ outcome: "not_found" }, { status: 404 });
+        }
+        if (result.outcome === "draft_expired") {
+          return Response.json({ outcome: "draft_expired" }, { status: 409 });
+        }
+        if (result.outcome === "stale_version") {
+          return Response.json({ outcome: "stale_version" }, { status: 409 });
+        }
+        if (result.outcome === "invalid_quote") {
+          return Response.json({ outcome: "invalid_quote" }, { status: 422 });
         }
         return Response.json({ outcome: "conflict" }, { status: 409 });
       } catch {

@@ -1187,6 +1187,74 @@ export function createTelegramWebhookHandler({
         }
         return new Response(null, { status: 200 });
       }
+      if (callbackQuery.data?.startsWith("checkout:")) {
+        if (
+          privateDrfBaseUrl &&
+          workloadCredential &&
+          typeof update.update_id === "number"
+        ) {
+          const parts = callbackQuery.data.split(":");
+          const draftId = parts[1];
+          const version = Number(parts[2]);
+          const funding = parts[3];
+          if (
+            draftId &&
+            Number.isSafeInteger(version) &&
+            (funding === "xtr" || funding === "wallet")
+          ) {
+            let text =
+              "در حال حاضر امکان نمایش پیشنهاد پرداخت وجود ندارد. لطفاً بعداً تلاش کنید.";
+            try {
+              const response = await fetch(
+                `${privateDrfBaseUrl}/private/v1/payments/checkout`,
+                {
+                  method: "POST",
+                  headers: {
+                    "Content-Type": "application/json",
+                    Authorization: `Bearer ${workloadCredential}`,
+                    "Idempotency-Key": `${update.update_id}:propose-checkout`,
+                  },
+                  body: JSON.stringify({
+                    update_id: update.update_id,
+                    action: "propose-checkout",
+                    actor: { telegram_id: actorId },
+                    chat: { id: chatId, type: "private" },
+                    draft_id: draftId,
+                    version,
+                    funding,
+                  }),
+                },
+              );
+              const body = (await response.json().catch(() => null)) as {
+                outcome?: string;
+                split?: {
+                  wallet_amount?: number;
+                  xtr_amount?: number;
+                };
+              } | null;
+              if (
+                response.ok &&
+                body?.outcome === "checkout_proposed" &&
+                typeof body.split?.wallet_amount === "number" &&
+                typeof body.split?.xtr_amount === "number"
+              ) {
+                text = [
+                  "پیشنهاد پرداخت بیعانه:",
+                  `سهم کیف پول: ${body.split.wallet_amount} ستاره`,
+                  `سهم پرداخت تلگرام: ${body.split.xtr_amount} ستاره`,
+                ].join("\n");
+              }
+            } catch {
+              // Keep the fallback Persian response.
+            }
+            await callTelegram(botToken, "sendMessage", {
+              chat_id: chatId,
+              text,
+            });
+          }
+        }
+        return new Response(null, { status: 200 });
+      }
       if (callbackQuery.data?.startsWith("offer:")) {
         if (
           privateDrfBaseUrl &&
