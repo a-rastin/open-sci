@@ -225,7 +225,8 @@ test("a Wallet Top-Up closes new pre-checkout approval after 15 minutes from iss
     // After the previous approved attempts' settlement windows have expired, a
     // new Top-Up invoice is allowed again. It can be approved before 15 minutes,
     // but loses eligibility if the Customer's active association is revoked
-    // before it settles inside its grace window.
+    // before it settles inside its grace window; the late verified charge is
+    // compensated with a full XTR refund request instead of settling.
     nowMs = NOW_MS + 21 * MINUTE_MS;
     const revokedPayload = await startTopUp(ACTOR, 400);
     nowMs = NOW_MS + 35 * MINUTE_MS;
@@ -276,7 +277,7 @@ test("a Wallet Top-Up closes new pre-checkout approval after 15 minutes from iss
         revokedPayload,
         400,
       ),
-    ).toBe("not_applicable");
+    ).toBe("compensation_recorded");
     // The replacement active association for the same Customer can read the
     // Wallet, and the revoked-association charge granted no credit.
     expect(await readWallet(NEW_ACTOR)).toBe(200);

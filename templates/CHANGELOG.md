@@ -38,6 +38,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) · Versioning: 
 - **[scope]** Behavior or architecture change and *why* it changed. (`path/to/file.ext`)
 
 ### Fixed
+- **[stale-deposit-compensation]** Reconciled legacy Spec 03 ticket-03 revoked-association non-Deposit test expectations to `compensation_recorded`, full XTR compensation refund requests, and transfer-invalidated attempts; the full Spec 03 suite passes (33 tests). (`tests/tdd/spec-03-ticket-03-test-03.ts`, `tests/tdd/spec-03-ticket-03-test-04.ts`)
 - **[scope]** Root cause → fix. (`path/to/file.ext`)
 
 ### Removed

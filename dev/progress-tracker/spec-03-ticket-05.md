@@ -4,7 +4,7 @@ name: progress-tracker-s-03-t-05
 
 # Progress Tracker - Spec - 03 - Ticket - 05
 
-**Status:** implementation complete; ticket-05 automated checks pass, legacy ticket-03 revoked-association assertions and live deployment checks pending.
+**Status:** implementation complete; automated checks pass, live deployment checks pending.
 
 ## Implemented
 - Discard (`discard-intake`), expired-draft sweep, expired-draft replacement, Customer transfer approval (`approve-transfer`), and Manager customer-access recovery now atomically invalidate active `settlement_attempts` tied to the ended draft or revoked Customer/payer association and release their active `wallet_holds` before removing the draft or swapping access. Attempt rows retain their original payer, amount, and charge subject as detached financial evidence, draft cleanup work is still recorded, and no discarded intake or Order is restored.
@@ -20,7 +20,8 @@ name: progress-tracker-s-03-t-05
 
 ## Verification
 - `npx vitest run tests/tdd/spec-03-ticket-05-test-*.ts --testTimeout=30000`: 7 files, 7 tests passed.
-- `npx vitest run tests/tdd/spec-03-ticket-*.ts --testTimeout=30000`: 31 of 33 tests passed; `tests/tdd/spec-03-ticket-03-test-03.ts` and `tests/tdd/spec-03-ticket-03-test-04.ts` still assert the superseded `not_applicable` outcome and `active` attempt status for revoked-association non-Deposit charges, which now produce `compensation_recorded` and invalidate the attempt.
+- `npx vitest run tests/tdd/spec-03-ticket-03-test-03.ts tests/tdd/spec-03-ticket-03-test-04.ts --testTimeout=30000`: 2 files, 2 tests passed after reconciling their revoked-association non-Deposit expectations to `compensation_recorded`, full XTR compensation refund requests, and transfer-invalidated attempts.
+- `npx vitest run tests/tdd/spec-03-ticket-*.ts --testTimeout=30000`: 33 files, 33 tests passed across Spec 03.
 
 ## Unverified deployment checks
 - Live Telegram successful-payment and refund events after membership departure, transfer, discard, and exact cutoff; production database lock contention for the attempt/draft lock order; real Manager recovery and Customer transfer flows; and refund processing of persisted compensation requests by the refund interface/scheduling have not been exercised; tests use PGlite as the real local PostgreSQL engine, controlled time, and stubbed Telegram/private DRF boundaries with controlled outcomes.

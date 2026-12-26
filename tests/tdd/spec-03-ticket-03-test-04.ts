@@ -306,7 +306,9 @@ test("Final Payment and Paid Revision charge subjects share the non-Deposit 15-m
     expect(await walletGrants()).toBe(0);
 
     // Later eligible attempts lose eligibility when the Customer's active
-    // association is revoked before settlement inside their grace window.
+    // association is revoked before settlement inside their grace window;
+    // transfer approval invalidates those attempts and late verified charges
+    // are compensated with full XTR refund requests instead of settling.
     nowMs = NOW_MS + 21 * MINUTE_MS;
     const fpRevoked = await seedFinalPaymentSubject("revoked", 500, nowMs);
     const prRevoked = await seedPaidRevisionSubject("revoked", 100, nowMs);
@@ -351,13 +353,13 @@ test("Final Payment and Paid Revision charge subjects share the non-Deposit 15-m
     nowMs = NOW_MS + 37 * MINUTE_MS;
     expect(
       await settle("tg-charge-s03-t03-fp-revoked-0005", fpRevoked.payload, 500),
-    ).toBe("not_applicable");
+    ).toBe("compensation_recorded");
     expect(
       await settle("tg-charge-s03-t03-pr-revoked-0006", prRevoked.payload, 100),
-    ).toBe("not_applicable");
-    expect(await attemptStatus("attempt-fp-revoked")).toBe("active");
+    ).toBe("compensation_recorded");
+    expect(await attemptStatus("attempt-fp-revoked")).toBe("invalidated");
     expect(await installmentStatus("inst-final-revoked")).toBe("outstanding");
-    expect(await attemptStatus("attempt-pr-revoked")).toBe("active");
+    expect(await attemptStatus("attempt-pr-revoked")).toBe("invalidated");
     expect(await walletGrants()).toBe(0);
   } finally {
     await database.close();
