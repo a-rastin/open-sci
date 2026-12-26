@@ -5250,8 +5250,8 @@ export function createPrivateDrfHandler({
                 [randomUUID(), attempt.customer_id, totalAmount, now()],
               );
               await tx.query(
-                "update payment_events set outcome = 'settled' where telegram_charge_id = $1",
-                [chargeId],
+                "update payment_events set outcome = 'settled', evidence = $2::jsonb where telegram_charge_id = $1",
+                [chargeId, JSON.stringify({ attempt_id: attempt.id })],
               );
               return { status: 200, outcome: "settled" };
             }
@@ -5287,8 +5287,12 @@ export function createPrivateDrfHandler({
                 [attempt.id],
               );
               await tx.query(
-                "update payment_events set outcome = 'settled', order_id = $2 where telegram_charge_id = $1",
-                [chargeId, orderId],
+                "update payment_events set outcome = 'settled', order_id = $2, evidence = $3::jsonb where telegram_charge_id = $1",
+                [
+                  chargeId,
+                  orderId,
+                  JSON.stringify({ attempt_id: attempt.id }),
+                ],
               );
               return {
                 status: 200,
@@ -5458,8 +5462,12 @@ export function createPrivateDrfHandler({
               attempt.draft_id,
             ]);
             await tx.query(
-              "update payment_events set outcome = 'settled', order_id = $2 where telegram_charge_id = $1",
-              [chargeId, orderId],
+              "update payment_events set outcome = 'settled', order_id = $2, evidence = $3::jsonb where telegram_charge_id = $1",
+              [
+                chargeId,
+                orderId,
+                JSON.stringify({ attempt_id: attempt.id }),
+              ],
             );
             return {
               status: 200,

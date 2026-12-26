@@ -4796,11 +4796,14 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
         category: string;
         total: number | string;
       }>(
-        `select case when subject like 'topup:%' then 'top_up' else 'direct_xtr' end as category,
-                coalesce(sum(amount), 0) as total
-           from settlement_attempts
-          where status = 'settled' and funding = 'xtr'
-            and created_at >= $1 and created_at < $2
+        `select case when sa.subject like 'topup:%' then 'top_up' else 'direct_xtr' end as category,
+                coalesce(sum(sa.amount), 0) as total
+           from payment_events pe
+           join settlement_attempts sa on sa.id = pe.evidence->>'attempt_id'
+          where pe.kind = 'successful_payment'
+            and pe.outcome = 'settled'
+            and sa.funding = 'xtr'
+            and pe.created_at >= $1 and pe.created_at < $2
           group by 1`,
         [period.from, period.to],
       );
@@ -4878,6 +4881,12 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
                on sa.status = 'settled' and sa.funding = 'xtr'
               and (sa.subject = 'deposit:' || d.draft_id
                    or sa.subject = 'final_payment:' || d.id)
+            where exists (
+              select 1 from payment_events pe
+               where pe.evidence->>'attempt_id' = sa.id
+                 and pe.kind = 'successful_payment'
+                 and pe.outcome = 'settled'
+            )
             group by d.id
          ),
          order_wallet as (
@@ -4916,6 +4925,12 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
            left join settlement_attempts sa
              on sa.status = 'settled' and sa.funding = 'xtr'
             and sa.subject = 'paid_revision:' || dr.id
+            and exists (
+              select 1 from payment_events pe
+               where pe.evidence->>'attempt_id' = sa.id
+                 and pe.kind = 'successful_payment'
+                 and pe.outcome = 'settled'
+            )
           group by dr.id, dr.delivered_at`,
         [period.from, period.to],
       );
