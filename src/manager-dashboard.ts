@@ -187,6 +187,17 @@ const ORDER_ACCESS_SCHEMA = `
   alter table orders add column if not exists intake jsonb not null default '{}'::jsonb;
   alter table orders add column if not exists accepted_at timestamptz;
   alter table orders add column if not exists due_at timestamptz;
+  alter table orders add column if not exists selected_deliverable_version integer;
+  create table if not exists work_items (
+    id text primary key,
+    kind text not null,
+    draft_id text,
+    customer_id text,
+    order_id text,
+    status text not null default 'pending',
+    created_at timestamptz not null default now()
+  );
+  alter table work_items add column if not exists order_id text;
   create table if not exists order_files (
     id text primary key,
     order_id text not null,
@@ -954,7 +965,8 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
         quote: unknown;
         intake: unknown;
         due_at: Date | string | null;
-      }>("select id, service, status, version, quote, intake, due_at from orders where id = $1", [orderId]);
+        selected_deliverable_version: number | string | null;
+      }>("select id, service, status, version, quote, intake, due_at, selected_deliverable_version from orders where id = $1", [orderId]);
       const order = orderRows.rows[0];
       if (!order) {
         return new Response(null, { status: 404 });
@@ -975,6 +987,10 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
           service: order.service,
           status: order.status,
           version: Number(order.version),
+          selected_deliverable_version:
+            order.selected_deliverable_version == null
+              ? null
+              : Number(order.selected_deliverable_version),
           overdue:
             order.due_at != null &&
             new Date(order.due_at).getTime() < now().getTime(),
@@ -2317,6 +2333,115 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
     }
   };
 
+  const handleReadyOrder = async (request: Request, orderId: string): Promise<Response> => {
+    const token = readCookie(request, "manager_session");
+    const session = token ? sessions.get(token) : undefined;
+    const currentTime = now().getTime();
+    if (
+      session &&
+      (currentTime - session.lastActivityAt >= IDLE_TIMEOUT_MS || currentTime - session.signedInAt >= ABSOLUTE_TIMEOUT_MS)
+    ) {
+      if (token) sessions.delete(token);
+      return new Response(null, { status: 401 });
+    }
+    const manager = session ? managers.find((candidate) => candidate.name === session.name) : undefined;
+    if (!manager) {
+      return new Response(null, { status: 401 });
+    }
+    session.lastActivityAt = currentTime;
+
+    const csrfCookie = readCookie(request, "manager_csrf");
+    const csrfHeader = request.headers.get("x-csrf-token");
+    if (!csrfCookie || !csrfHeader || !safeEqual(csrfCookie, csrfHeader)) {
+      return new Response(null, { status: 403 });
+    }
+
+    if (!manager.permissions?.includes("fulfilment")) {
+      return new Response(null, { status: 403 });
+    }
+
+    let form: FormData;
+    try {
+      form = await request.formData();
+    } catch {
+      return new Response(null, { status: 400 });
+    }
+    const rawVersion = String(form.get("version") ?? "");
+    const expectedVersion = /^[1-9]\d*$/.test(rawVersion) ? Number(rawVersion) : Number.NaN;
+    const rawDeliverableVersion = String(form.get("deliverable_version") ?? "");
+    const deliverableVersion = /^[1-9]\d*$/.test(rawDeliverableVersion)
+      ? Number(rawDeliverableVersion)
+      : Number.NaN;
+    if (!Number.isSafeInteger(expectedVersion) || !Number.isSafeInteger(deliverableVersion)) {
+      return new Response(null, { status: 422 });
+    }
+
+    try {
+      await ensureOrderAccessSchema();
+      const result = await database!.transaction(async (tx) => {
+        const orderRows = await tx.query<{
+          status: string;
+          version: number | string;
+          customer_id: string;
+        }>(
+          "select status, version, customer_id from orders where id = $1 for update",
+          [orderId],
+        );
+        const order = orderRows.rows[0];
+        if (!order) {
+          return 404;
+        }
+        if (order.status !== "in_progress" || Number(order.version) !== expectedVersion) {
+          return 409;
+        }
+        const deliverableRows = await tx.query<{ package_name: string }>(
+          "select package_name from deliverables where order_id = $1 and version = $2",
+          [orderId, deliverableVersion],
+        );
+        const deliverable = deliverableRows.rows[0];
+        if (!deliverable) {
+          return 422;
+        }
+        const notice =
+          deliverable.package_name === "paper.zip"
+            ? "مقاله شما آماده است!"
+            : deliverable.package_name === "thesis.zip"
+              ? "پایان‌نامه شما آماده است!"
+              : deliverable.package_name === "proposal.zip"
+                ? "پروپوزال شما آماده است!"
+                : null;
+        if (!notice) {
+          return 422;
+        }
+        const updated = await tx.query(
+          "update orders set status = 'awaiting_final_payment', selected_deliverable_version = $3, version = version + 1 where id = $1 and status = 'in_progress' and version = $2 returning id",
+          [orderId, expectedVersion, deliverableVersion],
+        );
+        if (updated.rows.length === 0) {
+          return 409;
+        }
+        await tx.query(
+          "insert into work_items (id, kind, customer_id, order_id) values ($1, 'readiness_notice', $2, $3)",
+          [randomUUID(), order.customer_id, orderId],
+        );
+        await tx.query(
+          "insert into audit_entries (manager, role, target, reason, created_at) values ($1, $2, $3, $4, $5)",
+          [manager.name, "fulfilment", orderId, `order_ready:${deliverable.package_name}:v${deliverableVersion}`, now()],
+        );
+        return 200;
+      });
+      if (result !== 200) {
+        return new Response(null, { status: result });
+      }
+      return Response.json(
+        { outcome: "order_ready", deliverable_version: deliverableVersion },
+        { status: 200 },
+      );
+    } catch {
+      return new Response(null, { status: 503 });
+    }
+  };
+
   const handleRegisterDeliverable = async (request: Request, orderId: string): Promise<Response> => {
     const token = readCookie(request, "manager_session");
     const session = token ? sessions.get(token) : undefined;
@@ -2513,6 +2638,11 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
     const orderDeliverables = url.pathname.match(/^\/managers\/orders\/([^/]+)\/deliverables$/);
     if (request.method === "POST" && orderDeliverables) {
       return database ? handleRegisterDeliverable(request, decodeURIComponent(orderDeliverables[1])) : new Response(null, { status: 503 });
+    }
+
+    const orderReady = url.pathname.match(/^\/managers\/orders\/([^/]+)\/ready$/);
+    if (request.method === "POST" && orderReady) {
+      return database ? handleReadyOrder(request, decodeURIComponent(orderReady[1])) : new Response(null, { status: 503 });
     }
 
     const orderDetail = url.pathname.match(/^\/managers\/orders\/([^/]+)$/);

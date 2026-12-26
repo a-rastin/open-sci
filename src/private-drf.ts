@@ -877,9 +877,11 @@ const SCHEMA = `
     kind text not null,
     draft_id text,
     customer_id text,
+    order_id text,
     status text not null default 'pending',
     created_at timestamptz not null default now()
   );
+  alter table work_items add column if not exists order_id text;
   create table if not exists staged_files (
     id text primary key,
     draft_id text not null,
@@ -1252,14 +1254,16 @@ export function createPrivateDrfHandler({
             kind: string;
             draft_id: string | null;
             customer_id: string | null;
+            order_id: string | null;
           }>(
-            "select id, kind, draft_id, customer_id from work_items where status = 'pending' order by created_at, id",
+            "select id, kind, draft_id, customer_id, order_id from work_items where status = 'pending' order by created_at, id",
           );
           return work.rows.map((row) => ({
             id: row.id,
             kind: row.kind,
             draft_id: row.draft_id,
             customer_id: row.customer_id,
+            order_id: row.order_id,
           }));
         });
         return Response.json(
@@ -1291,9 +1295,11 @@ export function createPrivateDrfHandler({
           id: string;
           kind: string;
           draft_id: string | null;
+          customer_id: string | null;
+          order_id: string | null;
           status: string;
         }>(
-          "select id, kind, draft_id, status from work_items where id = $1",
+          "select id, kind, draft_id, customer_id, order_id, status from work_items where id = $1",
           [body.work_id],
         );
         const work = workRows.rows[0];
@@ -1302,6 +1308,95 @@ export function createPrivateDrfHandler({
         }
         if (work.status !== "pending") {
           return Response.json({ outcome: "already_processed" }, { status: 200 });
+        }
+        if (work.kind === "readiness_notice") {
+          if (!botToken) {
+            return Response.json(
+              { outcome: "dependency_unavailable" },
+              { status: 503 },
+            );
+          }
+          if (!work.order_id || !work.customer_id) {
+            return Response.json(
+              { outcome: "unsupported_work" },
+              { status: 422 },
+            );
+          }
+          const orderRows = await database.query<{
+            package_name: string | null;
+          }>(
+            "select d.package_name from orders o left join deliverables d on d.order_id = o.id and d.version = o.selected_deliverable_version where o.id = $1",
+            [work.order_id],
+          );
+          const packageName = orderRows.rows[0]?.package_name;
+          const notice =
+            packageName === "paper.zip"
+              ? "مقاله شما آماده است!"
+              : packageName === "thesis.zip"
+                ? "پایان‌نامه شما آماده است!"
+                : packageName === "proposal.zip"
+                  ? "پروپوزال شما آماده است!"
+                  : null;
+          if (!notice) {
+            return Response.json(
+              { outcome: "unsupported_work" },
+              { status: 422 },
+            );
+          }
+          const associationRows = await database.query<{
+            telegram_id: number | string;
+          }>(
+            "select telegram_id from customer_associations where customer_id = $1 and active = true limit 1",
+            [work.customer_id],
+          );
+          const telegramId = Number(associationRows.rows[0]?.telegram_id);
+          if (!Number.isSafeInteger(telegramId)) {
+            return Response.json(
+              { outcome: "unsupported_work" },
+              { status: 422 },
+            );
+          }
+          let messageResponse: Response;
+          try {
+            messageResponse = await fetch(
+              `https://api.telegram.org/bot${botToken}/sendMessage`,
+              {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ chat_id: telegramId, text: notice }),
+              },
+            );
+          } catch {
+            return Response.json(
+              { outcome: "dependency_unavailable" },
+              { status: 503 },
+            );
+          }
+          let messageResult: { ok?: boolean } | null = null;
+          try {
+            messageResult = (await messageResponse.json()) as typeof messageResult;
+          } catch {
+            messageResult = null;
+          }
+          if (!messageResponse.ok || messageResult?.ok !== true) {
+            return Response.json(
+              { outcome: "dependency_unavailable" },
+              { status: 503 },
+            );
+          }
+          const completed = await database.transaction(async (tx) => {
+            const updated = await tx.query<{ id: string }>(
+              "update work_items set status = 'completed' where id = $1 and status = 'pending' returning id",
+              [body.work_id],
+            );
+            return updated.rows.length > 0;
+          });
+          return Response.json(
+            {
+              outcome: completed ? "notification_sent" : "already_processed",
+            },
+            { status: 200 },
+          );
         }
         if (work.kind !== "order_archive") {
           return Response.json({ outcome: "unsupported_work" }, { status: 422 });
