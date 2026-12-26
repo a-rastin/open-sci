@@ -206,6 +206,7 @@ const ORDER_ACCESS_SCHEMA = `
     created_at timestamptz not null default now()
   );
   alter table work_items add column if not exists order_id text;
+  alter table work_items add column if not exists revision_request_id text;
   create table if not exists order_files (
     id text primary key,
     order_id text not null,
@@ -227,6 +228,7 @@ const ORDER_ACCESS_SCHEMA = `
     created_at timestamptz not null default now(),
     unique (order_id, version)
   );
+  alter table deliverables add column if not exists revision_request_id text;
   create table if not exists delivery_attempts (
     id text primary key,
     work_id text not null references work_items(id),
@@ -3653,6 +3655,231 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
     );
   };
 
+  const handleRevisionRelease = async (
+    request: Request,
+    revisionRequestId: string,
+  ): Promise<Response> => {
+    const token = readCookie(request, "manager_session");
+    const session = token ? sessions.get(token) : undefined;
+    const currentTime = now().getTime();
+    if (
+      session &&
+      (currentTime - session.lastActivityAt >= IDLE_TIMEOUT_MS ||
+        currentTime - session.signedInAt >= ABSOLUTE_TIMEOUT_MS)
+    ) {
+      if (token) sessions.delete(token);
+      return new Response(null, { status: 401 });
+    }
+    const manager = session
+      ? managers.find((candidate) => candidate.name === session.name)
+      : undefined;
+    if (!manager) {
+      return new Response(null, { status: 401 });
+    }
+    session.lastActivityAt = currentTime;
+
+    const csrfCookie = readCookie(request, "manager_csrf");
+    const csrfHeader = request.headers.get("x-csrf-token");
+    if (!csrfCookie || !csrfHeader || !safeEqual(csrfCookie, csrfHeader)) {
+      return new Response(null, { status: 403 });
+    }
+
+    if (!manager.permissions?.includes("fulfilment")) {
+      return new Response(null, { status: 403 });
+    }
+    if (!database) {
+      return new Response(null, { status: 503 });
+    }
+
+    let form: FormData;
+    try {
+      form = await request.formData();
+    } catch {
+      return new Response(null, { status: 400 });
+    }
+    const rawVersion = String(form.get("content_version") ?? "");
+    const contentVersion = /^[1-9]\d*$/.test(rawVersion)
+      ? Number(rawVersion)
+      : Number.NaN;
+    const fileValue = form.get("file");
+    if (
+      !Number.isSafeInteger(contentVersion) ||
+      !fileValue ||
+      typeof fileValue === "string"
+    ) {
+      return new Response(null, { status: 422 });
+    }
+    const fileName =
+      typeof (fileValue as File).name === "string"
+        ? (fileValue as File).name
+        : "";
+    let bytes: Uint8Array;
+    try {
+      bytes = new Uint8Array(await (fileValue as Blob).arrayBuffer());
+    } catch {
+      return new Response(null, { status: 422 });
+    }
+
+    try {
+      await ensureOrderAccessSchema();
+      const revisionRows = await database.query<{
+        id: string;
+        order_id: string;
+        status: string;
+        content_version: number | string;
+        service: string;
+        customer_id: string;
+      }>(
+        "select rr.id, rr.order_id, rr.status, rr.content_version, o.service, o.customer_id from revision_requests rr join orders o on o.id = rr.order_id where rr.id = $1",
+        [revisionRequestId],
+      );
+      const revision = revisionRows.rows[0];
+      if (!revision) {
+        return new Response(null, { status: 404 });
+      }
+      const packageName = validateDeliverablePackage(
+        revision.service,
+        fileName,
+        bytes,
+      );
+      if (!packageName) {
+        return new Response(null, { status: 422 });
+      }
+      if (
+        revision.status !== "confirmed" ||
+        Number(revision.content_version) !== contentVersion
+      ) {
+        return new Response(null, { status: 409 });
+      }
+      const destinationRows = await database.query(
+        "select 1 from customer_associations where customer_id = $1 and active = true limit 1",
+        [revision.customer_id],
+      );
+      if (destinationRows.rows.length === 0) {
+        return new Response(null, { status: 409 });
+      }
+      if (!botToken || typeof archiveChatId !== "number") {
+        return new Response(null, { status: 503 });
+      }
+
+      const checksum = createHash("sha256").update(bytes).digest("hex");
+      const uploadForm = new FormData();
+      uploadForm.append("chat_id", String(archiveChatId));
+      uploadForm.append(
+        "document",
+        new Blob([new Uint8Array(bytes)], { type: "application/zip" }),
+        packageName,
+      );
+      let uploadResponse: Response;
+      try {
+        uploadResponse = await fetch(
+          `https://api.telegram.org/bot${botToken}/sendDocument`,
+          { method: "POST", body: uploadForm },
+        );
+      } catch {
+        return new Response(null, { status: 503 });
+      }
+      let uploadResult: {
+        ok?: boolean;
+        result?: {
+          message_id?: unknown;
+          chat?: { id?: unknown };
+          document?: { file_id?: unknown };
+        };
+      } | null = null;
+      try {
+        uploadResult = (await uploadResponse.json()) as typeof uploadResult;
+      } catch {
+        uploadResult = null;
+      }
+      const messageId = Number(uploadResult?.result?.message_id);
+      const chatId = Number(uploadResult?.result?.chat?.id);
+      const fileId = uploadResult?.result?.document?.file_id;
+      if (
+        !uploadResponse.ok ||
+        uploadResult?.ok !== true ||
+        !Number.isSafeInteger(messageId) ||
+        chatId !== archiveChatId ||
+        typeof fileId !== "string" ||
+        fileId.length === 0
+      ) {
+        return new Response(null, { status: 503 });
+      }
+
+      const registered = await database.transaction(async (tx) => {
+        const lockedRows = await tx.query<{
+          id: string;
+          order_id: string;
+          status: string;
+          content_version: number | string;
+          service: string;
+          customer_id: string;
+        }>(
+          "select rr.id, rr.order_id, rr.status, rr.content_version, o.service, o.customer_id from revision_requests rr join orders o on o.id = rr.order_id where rr.id = $1 for update of rr",
+          [revisionRequestId],
+        );
+        const current = lockedRows.rows[0];
+        if (!current) {
+          return { status: 404 };
+        }
+        if (
+          current.status !== "confirmed" ||
+          Number(current.content_version) !== contentVersion
+        ) {
+          return { status: 409 };
+        }
+        const versionRows = await tx.query<{ next_version: number | string }>(
+          "select coalesce(max(version), 0) + 1 as next_version from deliverables where order_id = $1",
+          [current.order_id],
+        );
+        const version = Number(versionRows.rows[0]?.next_version ?? 1);
+        await tx.query(
+          "insert into deliverables (id, order_id, version, package_name, checksum_sha256, archive_chat_id, archive_message_id, archive_file_id, created_at, revision_request_id) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+          [
+            randomUUID(),
+            current.order_id,
+            version,
+            packageName,
+            checksum,
+            chatId,
+            messageId,
+            fileId,
+            now(),
+            revisionRequestId,
+          ],
+        );
+        const workId = randomUUID();
+        await tx.query(
+          "insert into work_items (id, kind, customer_id, order_id, revision_request_id) values ($1, 'revision_delivery', $2, $3, $4)",
+          [workId, current.customer_id, current.order_id, revisionRequestId],
+        );
+        await tx.query(
+          "insert into audit_entries (manager, role, target, reason, created_at) values ($1, $2, $3, $4, $5)",
+          [
+            manager.name,
+            "fulfilment",
+            `revision_release:${revisionRequestId}`,
+            `revision_deliverable_released:${packageName}:v${version}`,
+            now(),
+          ],
+        );
+        return { status: 200, workId };
+      });
+      if (registered.status !== 200) {
+        return new Response(null, { status: registered.status });
+      }
+      return Response.json(
+        {
+          outcome: "revision_deliverable_released",
+          work_id: registered.workId,
+        },
+        { status: 200 },
+      );
+    } catch {
+      return new Response(null, { status: 503 });
+    }
+  };
+
   const handleRevisionRequestAction = async (
     request: Request,
     revisionRequestId: string,
@@ -3904,6 +4131,13 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
             decodeURIComponent(revisionAction[1]),
             revisionAction[2] as "review" | "confirm" | "decline",
           )
+        : new Response(null, { status: 503 });
+    }
+
+    const revisionRelease = url.pathname.match(/^\/managers\/revision-requests\/([^/]+)\/release$/);
+    if (request.method === "POST" && revisionRelease) {
+      return database
+        ? handleRevisionRelease(request, decodeURIComponent(revisionRelease[1]))
         : new Response(null, { status: 503 });
     }
 

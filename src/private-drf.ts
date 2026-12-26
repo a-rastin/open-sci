@@ -933,6 +933,7 @@ const SCHEMA = `
     created_at timestamptz not null default now()
   );
   alter table work_items add column if not exists order_id text;
+  alter table work_items add column if not exists revision_request_id text;
   create table if not exists delivery_attempts (
     id text primary key,
     work_id text not null references work_items(id),
@@ -1784,9 +1785,10 @@ export function createPrivateDrfHandler({
           draft_id: string | null;
           customer_id: string | null;
           order_id: string | null;
+          revision_request_id: string | null;
           status: string;
         }>(
-          "select id, kind, draft_id, customer_id, order_id, status from work_items where id = $1",
+          "select id, kind, draft_id, customer_id, order_id, revision_request_id, status from work_items where id = $1",
           [body.work_id],
         );
         const work = workRows.rows[0];
@@ -1901,14 +1903,19 @@ export function createPrivateDrfHandler({
             { status: 200 },
           );
         }
-        if (work.kind === "delivery") {
+        if (work.kind === "delivery" || work.kind === "revision_delivery") {
+          const isRevisionDelivery = work.kind === "revision_delivery";
           if (!botToken) {
             return Response.json(
               { outcome: "dependency_unavailable" },
               { status: 503 },
             );
           }
-          if (!work.order_id || !work.customer_id) {
+          if (
+            !work.order_id ||
+            !work.customer_id ||
+            (isRevisionDelivery && !work.revision_request_id)
+          ) {
             return Response.json(
               { outcome: "unsupported_work" },
               { status: 422 },
@@ -1916,6 +1923,7 @@ export function createPrivateDrfHandler({
           }
           const orderId = work.order_id;
           const customerId = work.customer_id;
+          const revisionRequestId = work.revision_request_id;
           const readDeliveryTarget = async (): Promise<
             | { response: Response }
             | {
@@ -1923,48 +1931,78 @@ export function createPrivateDrfHandler({
                 destination: number;
               }
           > => {
-            const orderRows = await database.query<{
-              status: string;
-              selected_deliverable_version: number | string | null;
-              archive_file_id: string | null;
-            }>(
-              "select o.status, o.selected_deliverable_version, d.archive_file_id from orders o left join deliverables d on d.order_id = o.id and d.version = o.selected_deliverable_version where o.id = $1 and o.customer_id = $2",
-              [orderId, customerId],
-            );
-            const order = orderRows.rows[0];
-            if (!order || order.selected_deliverable_version == null) {
-              return {
-                response: Response.json(
-                  { outcome: "unsupported_work" },
-                  { status: 422 },
-                ),
-              };
+            let archiveFileId: string | null | undefined;
+            if (isRevisionDelivery) {
+              const revisionRows = await database.query<{
+                revision_status: string;
+                archive_file_id: string | null;
+              }>(
+                "select rr.status as revision_status, d.archive_file_id from revision_requests rr join orders o on o.id = rr.order_id left join deliverables d on d.order_id = o.id and d.revision_request_id = rr.id where rr.id = $1 and rr.order_id = $2 and o.customer_id = $3 order by d.version desc limit 1",
+                [revisionRequestId, orderId, customerId],
+              );
+              const revision = revisionRows.rows[0];
+              if (!revision || revision.revision_status !== "confirmed") {
+                return {
+                  response: Response.json(
+                    { outcome: "delivery_blocked" },
+                    { status: 409 },
+                  ),
+                };
+              }
+              archiveFileId = revision.archive_file_id;
+            } else {
+              const orderRows = await database.query<{
+                status: string;
+                selected_deliverable_version: number | string | null;
+                archive_file_id: string | null;
+              }>(
+                "select o.status, o.selected_deliverable_version, d.archive_file_id from orders o left join deliverables d on d.order_id = o.id and d.version = o.selected_deliverable_version where o.id = $1 and o.customer_id = $2",
+                [orderId, customerId],
+              );
+              const order = orderRows.rows[0];
+              if (!order || order.selected_deliverable_version == null) {
+                return {
+                  response: Response.json(
+                    { outcome: "unsupported_work" },
+                    { status: 422 },
+                  ),
+                };
+              }
+              if (!order.archive_file_id) {
+                return {
+                  response: Response.json(
+                    { outcome: "delivery_blocked" },
+                    { status: 409 },
+                  ),
+                };
+              }
+              const installmentRows = await database.query<{
+                kind: string;
+                status: string;
+              }>(
+                "select kind, status from installment_payments where order_id = $1",
+                [orderId],
+              );
+              const settledKinds = new Set(
+                installmentRows.rows
+                  .filter((row) => row.status === "settled")
+                  .map((row) => row.kind),
+              );
+              if (
+                order.status !== "awaiting_delivery" ||
+                !settledKinds.has("deposit") ||
+                !settledKinds.has("final_payment")
+              ) {
+                return {
+                  response: Response.json(
+                    { outcome: "delivery_blocked" },
+                    { status: 409 },
+                  ),
+                };
+              }
+              archiveFileId = order.archive_file_id;
             }
-            if (!order.archive_file_id) {
-              return {
-                response: Response.json(
-                  { outcome: "delivery_blocked" },
-                  { status: 409 },
-                ),
-              };
-            }
-            const installmentRows = await database.query<{
-              kind: string;
-              status: string;
-            }>(
-              "select kind, status from installment_payments where order_id = $1",
-              [orderId],
-            );
-            const settledKinds = new Set(
-              installmentRows.rows
-                .filter((row) => row.status === "settled")
-                .map((row) => row.kind),
-            );
-            if (
-              order.status !== "awaiting_delivery" ||
-              !settledKinds.has("deposit") ||
-              !settledKinds.has("final_payment")
-            ) {
+            if (!archiveFileId) {
               return {
                 response: Response.json(
                   { outcome: "delivery_blocked" },
@@ -1988,7 +2026,7 @@ export function createPrivateDrfHandler({
               };
             }
             return {
-              order: { archive_file_id: order.archive_file_id },
+              order: { archive_file_id: archiveFileId },
               destination,
             };
           };
@@ -2140,6 +2178,16 @@ export function createPrivateDrfHandler({
               "update delivery_attempts set status = 'succeeded', telegram_message_id = $2, evidence = $3::jsonb where id = $1 and status = 'in_flight' returning id",
               [attemptId, Number(result.result?.message_id), JSON.stringify(result.result)],
             );
+            if (isRevisionDelivery) {
+              const updatedRevision = await tx.query<{ id: string }>(
+                "update revision_requests set status = 'delivered' where id = $1 and order_id = $2 and status = 'confirmed' returning id",
+                [revisionRequestId, work.order_id],
+              );
+              if (updatedRevision.rows.length === 0) {
+                throw new Error("revision_request_not_confirmed");
+              }
+              return true;
+            }
             const updatedOrder = await tx.query<{ id: string }>(
               "update orders set status = 'delivered', version = version + 1, first_delivered_at = coalesce(first_delivered_at, $2), free_revision_closes_at = coalesce(free_revision_closes_at, $3) where id = $1 and status = 'awaiting_delivery' returning id",
               [work.order_id, deliveredAt, closesAt],
@@ -2152,7 +2200,11 @@ export function createPrivateDrfHandler({
           });
           return Response.json(
             {
-              outcome: completed ? "deliverable_delivered" : "already_processed",
+              outcome: completed
+                ? isRevisionDelivery
+                  ? "revision_delivered"
+                  : "deliverable_delivered"
+                : "already_processed",
             },
             { status: 200 },
           );
