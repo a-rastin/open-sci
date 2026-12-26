@@ -1,0 +1,25 @@
+---
+name: progress-tracker-s-04-t-05
+---
+
+# Progress Tracker - Spec - 04 - Ticket - 05
+
+**Status:** implementation complete; automated tests were run during implementation, not re-run in this documentation step; live deployment checks pending.
+
+## Implemented
+- Durable `delivery` work processing now lives in the private work endpoint. A `delivery` item requires the bot token (503 `dependency_unavailable` otherwise), a matching Order and Customer, a frozen `selected_deliverable_version`, a registered archive file reference, an Order in `awaiting_delivery` with both Deposit and Final Payment installments settled, and an active customer association with a safe-integer Telegram destination. Blocked destinations or missing archive bytes return 409 `delivery_blocked` without sending, while channel membership is not rechecked so paid Deliverables are not suppressed by public-channel absence.
+- Processing claims the pending work item as `in_progress`, re-reads the Order, installment, and active-association eligibility immediately before external I/O, and inserts an `in_flight` `delivery_attempts` row (work, Customer, destination chat, frozen archive file ID) before calling Telegram `sendDocument` with only that `archive_file_id`. An in-flight association transfer leaves the attempt's original destination intact for reconciliation, already-claimed/completed items return `already_processed` without resending, and the `delivery_attempts` table is added to both the private DRF and Manager dashboard schemas.
+- Telegram outcomes stay distinct: a thrown/timed-out send records `review`/`delivery_review` (503); a confirmed HTTP or `ok:false` rejection records `failed`/`delivery_failed` (502); evidence whose chat ID, private chat type, or returned document `file_id` does not match the attempt destination and frozen package records `review`/`delivery_review` (409); none of those mark the Order delivered or change the first delivery instant. Only matched `ok` evidence atomically marks the work completed, stores the Telegram message ID and evidence on the attempt, moves the Order to `delivered` with a version bump, and coalesces `first_delivered_at` and `free_revision_closes_at`, so duplicate evidence is idempotent and replays never resend.
+- The Free Revision window opens on first successful delivery as one exclusive calendar month in `Asia/Tehran`, preserving local time and clamping to the last valid day of the target month. Customer Order history list/detail responses now include ISO `first_delivered_at` and `free_revision_closes_at` fields from the new Order columns.
+
+## TDD coverage
+- 9 Vitest tests in `tests/tdd/spec-04-ticket-05-test-01.ts` through `tests/tdd/spec-04-ticket-05-test-09.ts` cover: sending only the frozen selected ZIP to the active authorized private chat with first delivery recorded once and the Tehran month-end-clamped Free Revision cutoff; claiming work before external I/O so a concurrent processor does not resend to a changed association; rechecking full settlement immediately before send and blocking an Order whose Final Payment is no longer settled; treating mismatched package evidence as ambiguous review without delivery or replay resend; blocking inactive destinations or missing archive references without sending; recording an ambiguous timeout as review without delivery or resend; recording a confirmed Telegram rejection as distinct failure without delivery or resend; persisting the attempt's original Customer destination and frozen package before external I/O when the association changes in flight; and recording matched Telegram evidence on the attempt before marking the Order delivered.
+
+## Commit history
+- 18 `s04-t05` red/green commits: 9 red test commits `0f6427c`, `c0bf227`, `2321eb1`, `5770100`, `642f90b`, `d751414`, `f7eee22`, `66ac889`, and `50cc390`; 9 feature commits `0f78ab6`, `5748424`, `97e7dac`, `68e77a6`, `7156243`, `8738b39`, `b032583`, `faec0c9`, and `b316680`; Deliverable delivery rationale appended to `dev/why/deliverable-release.md` and `dev/why/index.md` (`20ad100`).
+
+## Verification
+- Not run in this documentation subagent step, per instruction; implementation commits were preceded by red/green test steps for each slice. No production source or test files were modified in this step.
+
+## Unverified deployment checks
+- Live Telegram `sendDocument` delivery from the production archive chat to Customer private chats, real timeout/network failure and telegram evidence payloads, production Manager schema migration of `delivery_attempts` and Order delivery columns, concurrent work processors and in-flight association transfers, real Tehran timezone month-end behavior, and live Customer history rendering of delivery timestamps have not been exercised outside tests. Tests use PGlite as the local PostgreSQL engine and stubbed Telegram boundaries with controlled outcomes and a controlled clock; Manager recovery for review/failed deliveries remains ticket 06, and Referral Reward release with ticket 08.
