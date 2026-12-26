@@ -76,3 +76,18 @@ For a verified successful charge that cannot apply, the ingestion path matches t
 **Rejected alternatives (inferred):** compensate through Wallet Credit or a Wallet grant, refund any payload-matched charge regardless of amount or payer, drop mismatched charges, or create a placeholder Order to attach the refund. Wallet compensation converts an external charge into internal credit and contradicts the no-conversion rule, mismatched refunds risk paying the wrong amount or person, and dropping evidence or inventing an Order hides the charge or creates a false Order lifecycle entry.
 
 **Related:** [Refund attempts persist before Telegram and ambiguous outcomes require audited resolution](#refund-attempts-persist-before-telegram-and-ambiguous-outcomes-require-audited-resolution)
+
+## Telegram reconciliation confirms in-review refunds from evidence and flags mismatches without resending
+
+**Id:** 90aa7688-4122-4605-8bb6-e960fdb04ef8
+**Type:** decision
+**Status:** active
+**Evidence:** inferred
+**Source:** dev/specs/spec-03.md; dev/tickets/spec-03/ticket-06.md; dev/system-design.md; src/manager-dashboard.ts; src/private-drf.ts; tests/tdd/spec-03-ticket-06-test-02.ts; tests/tdd/spec-03-ticket-06-test-05.ts; commits 19ed572, 19e4620, 39cf8a9, 6b64d0c, e89cc19, 153b214
+**Revisit when:** refund scheduling or retry in Specification 06, the Telegram refund transaction shape, or Manager resolution of review items changes
+
+During `/managers/payment-reconciliation`, Star Transactions entries with no `source` and `receiver.type === "user"` are treated as outgoing refund evidence when they carry a charge ID, positive safe-integer amount, and payer Telegram ID. A single `refund_attempts` row still `in_review` whose `refund_requests` row is also `in_review` and matches charge ID, payer, and amount is updated in a transaction to `confirmed` with structured evidence; an amount mismatch against an existing attempt upserts a `reconciliation_review_items` row keyed `refund_mismatch:<chargeId>` with `in_review` status and evidence. The scan never calls `refundStarPayment`, adds no Wallet Credit, and leaves unmatched or ambiguous refund attempts `in_review`. The GET review projection includes `refund_ambiguous` for in-review attempts and `refund_mismatch` items, while repeated scans and a later `refunded_payment` update leave the same confirmed outcome and item counts unchanged.
+
+**Reason:** ticket-06 requires matched refund evidence to update the existing refund outcome without a second external refund or duplicate Wallet Credit, and requires unresolved mismatches and ambiguous effects to appear in the Manager review interface without automatic resend; a timeout or missing webhook alone never proves a refund succeeded or failed. Confirming the existing attempt rather than creating another request preserves one external refund per charge; requiring charge ID, payer, amount, and unique in-review match prevents confirming the wrong refund; persisting mismatches in a keyed review table keeps repeated scans idempotent while retaining evidence. These requirements and the no-resend rule are confirmed by the specification, ticket, and design; the matching shape, evidence payload, and review table are inferred from the implementation and tests.
+
+**Rejected alternatives (inferred):** treat a timed-out refund as failed and retry or as succeeded automatically, create a new refund request or Wallet grant when ledger evidence appears, or confirm any outgoing transaction sharing only the charge ID. Retrying or resending risks a duplicate external refund; evidence of a refund should resolve the existing attempt, not duplicate credit; ignoring payer or amount could mark the wrong refund confirmed.

@@ -71,7 +71,7 @@ name: index
 
 ## P
 
-- [Paid outcomes](paid-outcomes.md) — fail-closed pre-checkout eligibility and replay, membership-independent payment event ingestion, charge-ID deduplication, atomic Deposit settlement with approved replacement guard and post-lock stale compensation, and shared non-Deposit timing and subject dispatch
+- [Paid outcomes](paid-outcomes.md) — fail-closed pre-checkout eligibility and replay, membership-independent payment event ingestion, charge-ID deduplication, atomic Deposit settlement with approved replacement guard and post-lock stale compensation, shared non-Deposit timing and subject dispatch, and Telegram reconciliation of missed charges with review evidence
 - [Pricing](pricing.md) — seeded catalog terms, flat-price sentinel, independent Degree prices, and offer/Quote locking
 - [Private ingress](private-ingress.md) — workload-credential isolation, per-actor limits, and fail-closed outcomes
 - [Private staging](private-staging.md) — content-validated source download, bounded DOCX checks, post-download recheck, staged-bytes cleanup on discard, expiry and expired-draft replacement, SAV metadata record validation, and open VPS-staging storage question
@@ -80,7 +80,7 @@ name: index
 
 ## R
 
-- [Refunds](refunds.md) — full-charge original-payer XTR refunds, persisted attempts with ambiguous review, separate redacted refund status, and compensation refund requests with mismatch review
+- [Refunds](refunds.md) — full-charge original-payer XTR refunds, persisted attempts with ambiguous review, separate redacted refund status, compensation refund requests with mismatch review, and Telegram reconciliation of in-review refunds without resending
 
 ## S
 
