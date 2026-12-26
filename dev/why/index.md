@@ -37,7 +37,7 @@ name: index
 
 ## D
 
-- [Deliverable release](deliverable-release.md) — validated private-archive Deliverable versions, explicit readiness selection, and durable Persian readiness notices
+- [Deliverable release](deliverable-release.md) — validated private-archive Deliverable versions, explicit readiness selection, durable Persian readiness notices, claimed delivery attempts, and matched Telegram receipt evidence
 
 ## E
 
