@@ -390,7 +390,50 @@ const isValidSav = (bytes: Uint8Array): boolean => {
   ) {
     return false;
   }
-  return true;
+  let offset = 176;
+  let variables = 0;
+  while (offset + 4 <= bytes.byteLength) {
+    const recordType = view.getInt32(offset, littleEndian);
+    if (recordType === 999) {
+      return variables > 0 && offset + 8 <= bytes.byteLength;
+    }
+    if (recordType !== 2 || offset + 32 > bytes.byteLength) {
+      return false;
+    }
+    const variableType = view.getInt32(offset + 4, littleEndian);
+    const hasLabel = view.getInt32(offset + 8, littleEndian);
+    const missingValues = view.getInt32(offset + 12, littleEndian);
+    if (
+      variableType < -1 ||
+      (hasLabel !== 0 && hasLabel !== 1) ||
+      missingValues < 0 ||
+      missingValues > 3
+    ) {
+      return false;
+    }
+    offset += 32;
+    if (hasLabel === 1) {
+      if (offset + 4 > bytes.byteLength) {
+        return false;
+      }
+      const labelLength = view.getInt32(offset, littleEndian);
+      if (labelLength < 0) {
+        return false;
+      }
+      offset += 4 + ((labelLength + 3) & ~3);
+      if (offset > bytes.byteLength) {
+        return false;
+      }
+    }
+    if (missingValues > 0) {
+      offset += missingValues * 8;
+      if (offset > bytes.byteLength) {
+        return false;
+      }
+    }
+    variables += 1;
+  }
+  return false;
 };
 
 const readZipU16 = (bytes: Uint8Array, offset: number): number =>
