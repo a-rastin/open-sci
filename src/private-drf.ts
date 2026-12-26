@@ -23,6 +23,7 @@ type PrivateDrfHandlerOptions = {
   redeemGiftCode?: (
     request: GiftCodeRedemptionRequest,
   ) => Promise<GiftCodeRedemptionResult>;
+  topUpLimits?: { min?: number; max?: number };
 };
 
 type VerifyContactBody = {
@@ -53,6 +54,7 @@ type VerifyContactBody = {
   skip?: unknown;
   option?: unknown;
   funding?: unknown;
+  amount?: unknown;
   file?: {
     file_id?: unknown;
     file_unique_id?: unknown;
@@ -902,6 +904,7 @@ export function createPrivateDrfHandler({
   enqueueWork,
   botToken,
   redeemGiftCode,
+  topUpLimits,
 }: PrivateDrfHandlerOptions) {
   let schemaReady: Promise<unknown> | undefined;
   const windows = new Map<number, { start: number; count: number }>();
@@ -1278,6 +1281,114 @@ export function createPrivateDrfHandler({
             },
             { status: 200 },
           );
+        }
+        if (body.action === "start-topup") {
+          const amount = body.amount;
+          const minimum = Math.max(1, topUpLimits?.min ?? 1);
+          const maximum = Math.min(10_000, topUpLimits?.max ?? 10_000);
+          if (
+            typeof body.update_id !== "number" ||
+            !Number.isSafeInteger(body.update_id) ||
+            typeof amount !== "number" ||
+            !Number.isSafeInteger(amount) ||
+            amount <= 0
+          ) {
+            return Response.json({ outcome: "invalid_request" }, { status: 422 });
+          }
+          if (amount < minimum || amount > maximum) {
+            return Response.json({ outcome: "invalid_amount" }, { status: 422 });
+          }
+          const idempotencyKey = request.headers.get("idempotency-key");
+          const expectedIdempotencyKey = `${body.update_id}:${body.action}`;
+          if (!idempotencyKey || idempotencyKey !== expectedIdempotencyKey) {
+            return Response.json({ outcome: "invalid_idempotency_key" }, { status: 422 });
+          }
+          const requestHash = createHash("sha256")
+            .update(
+              JSON.stringify([
+                body.update_id,
+                body.action,
+                actorId,
+                body.chat?.id ?? null,
+                body.chat?.type,
+                amount,
+              ]),
+            )
+            .digest("hex");
+          type TopUpResult = {
+            status: number;
+            outcome: string;
+            invoice?: unknown;
+          };
+          const parseInvoice = (value: unknown) =>
+            typeof value === "string" ? JSON.parse(value) : value;
+          const result = await database.transaction(
+            async (tx): Promise<TopUpResult> => {
+              const reserved = await tx.query(
+                "insert into idempotency_keys (idempotency_key, request_hash) values ($1, $2) on conflict (idempotency_key) do nothing returning idempotency_key",
+                [idempotencyKey, requestHash],
+              );
+              if (reserved.rows.length === 0) {
+                const existing = await tx.query<StoredIdempotencyRow>(
+                  "select request_hash, status, outcome, customer_id, approval_token, attempt_id, draft_id from idempotency_keys where idempotency_key = $1",
+                  [idempotencyKey],
+                );
+                const stored = existing.rows[0];
+                if (!stored || !sameRequest(stored, requestHash) || !stored.attempt_id) {
+                  return { status: 409, outcome: "conflict" };
+                }
+                const attempt = await tx.query<{ invoice: unknown }>(
+                  "select invoice from settlement_attempts where id = $1",
+                  [stored.attempt_id],
+                );
+                if (attempt.rows.length === 0) {
+                  return { status: 409, outcome: "conflict" };
+                }
+                return {
+                  status: stored.status ?? 409,
+                  outcome: stored.outcome ?? "conflict",
+                  invoice: parseInvoice(attempt.rows[0].invoice),
+                };
+              }
+              const attemptId = randomUUID();
+              const payloadToken = randomBytes(18).toString("base64url");
+              const invoice = {
+                title: "افزایش موجودی کیف پول",
+                description: "شارژ کیف پول با ستاره تلگرام",
+                payload: payloadToken,
+                provider_token: "",
+                currency: "XTR",
+                prices: [{ label: "افزایش موجودی", amount }],
+              };
+              await tx.query(
+                "insert into settlement_attempts (id, customer_id, draft_id, subject, payer_telegram_id, funding, amount, payload_token, invoice, created_at) values ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10)",
+                [
+                  attemptId,
+                  customerId,
+                  "",
+                  `topup:${attemptId}`,
+                  actorId,
+                  "xtr",
+                  amount,
+                  payloadToken,
+                  JSON.stringify(invoice),
+                  now(),
+                ],
+              );
+              await tx.query(
+                "update idempotency_keys set status = $2, outcome = $3, customer_id = $4, attempt_id = $5 where idempotency_key = $1",
+                [idempotencyKey, 200, "invoice_issued", customerId, attemptId],
+              );
+              return { status: 200, outcome: "invoice_issued", invoice };
+            },
+          );
+          if (result.outcome === "invoice_issued") {
+            return Response.json(
+              { outcome: "invoice_issued", invoice: result.invoice },
+              { status: 200 },
+            );
+          }
+          return Response.json({ outcome: "conflict" }, { status: 409 });
         }
         const balance = await database.query<{ spendable: number | string }>(
           "select coalesce(sum(amount), 0)::int as spendable from wallet_grants where customer_id = $1",

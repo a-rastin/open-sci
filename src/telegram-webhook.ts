@@ -56,6 +56,7 @@ export function createTelegramWebhookHandler({
   workloadCredential,
 }: TelegramWebhookOptions) {
   const pendingGiftCode = new Set<number>();
+  const pendingTopUp = new Set<number>();
   return async function handleWebhook(request: Request): Promise<Response> {
     if (
       !webhookSecret ||
@@ -717,6 +718,72 @@ export function createTelegramWebhookHandler({
       }
     };
 
+    const submitTopUp = async (
+      updateId: number,
+      chatId: number,
+      actorId: number,
+      rawAmount: string,
+    ) => {
+      if (!privateDrfBaseUrl || !workloadCredential) {
+        return;
+      }
+      const trimmed = rawAmount.trim();
+      const amount = /^\d+$/.test(trimmed) ? Number(trimmed) : NaN;
+      let sent = false;
+      if (Number.isSafeInteger(amount) && amount > 0) {
+        try {
+          const response = await fetch(`${privateDrfBaseUrl}/private/v1/wallet`, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: `Bearer ${workloadCredential}`,
+              "Idempotency-Key": `${updateId}:start-topup`,
+            },
+            body: JSON.stringify({
+              update_id: updateId,
+              action: "start-topup",
+              actor: { telegram_id: actorId },
+              chat: { id: chatId, type: "private" },
+              amount,
+            }),
+          });
+          const body = (await response.json().catch(() => null)) as {
+            outcome?: string;
+            invoice?: {
+              title?: string;
+              description?: string;
+              payload?: string;
+              provider_token?: string;
+              currency?: string;
+              prices?: Array<{ label?: string; amount?: number }>;
+            };
+          } | null;
+          if (response.ok && body?.outcome === "invoice_issued" && body.invoice) {
+            const invoice = body.invoice;
+            await callTelegram(botToken, "sendInvoice", {
+              chat_id: chatId,
+              title: invoice.title,
+              description: invoice.description,
+              payload: invoice.payload,
+              provider_token: invoice.provider_token,
+              currency: invoice.currency,
+              prices: invoice.prices,
+            });
+            pendingTopUp.delete(actorId);
+            sent = true;
+          }
+        } catch {
+          sent = false;
+        }
+      }
+      if (!sent) {
+        await callTelegram(botToken, "sendMessage", {
+          chat_id: chatId,
+          text: "مبلغ وارد شده نامعتبر است. لطفاً یک عدد صحیح مثبت در بازه مجاز وارد کنید.",
+        });
+      }
+    };
+
     if (
       callbackQuery?.data === "support" &&
       callbackQuery.message?.chat?.type === "private" &&
@@ -992,6 +1059,13 @@ export function createTelegramWebhookHandler({
           message.from.id,
           message.text,
         );
+      } else if (pendingTopUp.has(message.from.id)) {
+        await submitTopUp(
+          update.update_id,
+          message.chat.id,
+          message.from.id,
+          message.text,
+        );
       }
       return new Response(null, { status: 200 });
     }
@@ -1184,6 +1258,22 @@ export function createTelegramWebhookHandler({
             }
             await callTelegram(botToken, "sendMessage", { chat_id: chatId, text });
           }
+        }
+        return new Response(null, { status: 200 });
+      }
+      if (callbackQuery.data === "wallet:topup") {
+        if (await isMemberOfPublicChannel(actorId)) {
+          if (!(await hasActiveCustomerAssociation(actorId))) {
+            await sendVerificationInstructions(chatId);
+          } else {
+            pendingTopUp.add(actorId);
+            await callTelegram(botToken, "sendMessage", {
+              chat_id: chatId,
+              text: "مبلغ افزایش موجودی را به عدد صحیح و بر حسب ستاره وارد کنید.",
+            });
+          }
+        } else {
+          await sendJoinInstructions(chatId);
         }
         return new Response(null, { status: 200 });
       }
