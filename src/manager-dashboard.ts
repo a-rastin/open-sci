@@ -1063,10 +1063,17 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
     if (action !== "refund-deposit") {
       return new Response(null, { status: 422 });
     }
+    try {
+      await ensureRefundSchema();
+    } catch {
+      return new Response(null, { status: 503 });
+    }
+    if (String(form.get("amount") ?? "") !== "") {
+      return new Response(null, { status: 422 });
+    }
 
     let pending: PendingRefund | number;
     try {
-      await ensureRefundSchema();
       pending = await database!.transaction(async (tx): Promise<PendingRefund | number> => {
         const orderRows = await tx.query<{ version: number }>(
           "select version from orders where id = $1 for update",
@@ -1099,6 +1106,13 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
         );
         const charge = chargeRows.rows[0];
         if (!charge) {
+          return 409;
+        }
+        const existingAttempt = await tx.query(
+          "select 1 from refund_attempts where telegram_charge_id = $1 limit 1",
+          [charge.telegram_charge_id],
+        );
+        if (existingAttempt.rows.length > 0) {
           return 409;
         }
         const requestId = randomUUID();
