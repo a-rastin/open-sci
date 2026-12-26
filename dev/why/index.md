@@ -33,6 +33,7 @@ name: index
 ## C
 
 - [Channel membership](channel-membership.md) — who counts as a verified member in the public-channel gate
+- [Customer cancellation](customer-cancellation.md) — Support-mediated cancellation decisions, delivery-guarded closure, source-preserving refunds, late-charge compensation, and suppression of unsent work
 - [Customer identity](customer-identity.md) — ownership evidence, phone normalization, and opaque conflicts
 
 ## D
