@@ -3018,9 +3018,26 @@ export function createPrivateDrfHandler({
               attempt.status !== "active" ||
               attempt.funding !== "xtr" ||
               Number(attempt.payer_telegram_id) !== actorId ||
-              Number(attempt.amount) !== totalAmount ||
-              attempt.subject !== `deposit:${attempt.draft_id}`
+              Number(attempt.amount) !== totalAmount
             ) {
+              return markInapplicable();
+            }
+            if (attempt.subject === `topup:${attempt.id}`) {
+              await tx.query(
+                "update settlement_attempts set status = 'settled' where id = $1",
+                [attempt.id],
+              );
+              await tx.query(
+                "insert into wallet_grants (id, customer_id, source, amount, created_at) values ($1, $2, 'top_up', $3, $4)",
+                [randomUUID(), attempt.customer_id, totalAmount, now()],
+              );
+              await tx.query(
+                "update payment_events set outcome = 'settled' where telegram_charge_id = $1",
+                [chargeId],
+              );
+              return { status: 200, outcome: "settled" };
+            }
+            if (attempt.subject !== `deposit:${attempt.draft_id}`) {
               return markInapplicable();
             }
             const drafts = await tx.query<OrderDraftRow>(
