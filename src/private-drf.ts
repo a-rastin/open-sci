@@ -1621,16 +1621,24 @@ export function createPrivateDrfHandler({
           } catch {
             result = null;
           }
+          if (!response.ok || !result?.ok) {
+            return Response.json(
+              { outcome: "dependency_unavailable" },
+              { status: 503 },
+            );
+          }
           if (
-            !response.ok ||
-            !result?.ok ||
             Number(result.result?.chat?.id) !== destination ||
             result.result?.chat?.type !== "private" ||
             result.result?.document?.file_id !== order.archive_file_id
           ) {
+            await database.query(
+              "update work_items set status = 'review' where id = $1 and status = 'in_progress' returning id",
+              [body.work_id],
+            );
             return Response.json(
-              { outcome: "dependency_unavailable" },
-              { status: 503 },
+              { outcome: "delivery_review" },
+              { status: 409 },
             );
           }
           const deliveredAt = now();
