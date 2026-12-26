@@ -1368,6 +1368,11 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
     } catch {
       return new Response(null, { status: 400 });
     }
+    for (const key of form.keys()) {
+      if (key !== "version") {
+        return new Response(null, { status: 422 });
+      }
+    }
     const rawVersion = String(form.get("version") ?? "");
     const expectedVersion = /^[1-9]\d*$/.test(rawVersion) ? Number(rawVersion) : Number.NaN;
     if (!Number.isSafeInteger(expectedVersion)) {
