@@ -137,6 +137,38 @@ The shared settlement path recognizes non-Deposit subjects after checking attemp
 
 **Rejected alternatives (inferred):** implement Final Payment and Paid Revision lifecycle rules early inside this ticket, or add separate settlement endpoints per subject. Early guards would preempt Specifications 04 and 05, and separate endpoints would fragment charge deduplication, idempotency, and reconciliation evidence that the common settlement interface provides.
 
+**Narrowed by:** [Final Payment reuses the shared checkout seam and commits pending delivery with settlement](#final-payment-reuses-the-shared-checkout-seam-and-commits-pending-delivery-with-settlement); [Verified stale Final Payment charges record compensation rather than being dropped](#verified-stale-final-payment-charges-record-compensation-rather-than-being-dropped) — Specification 04 ticket-04 now applies Final Payment readiness, settlement, and stale-charge guards; Paid Revision lifecycle guards remain with Specification 05.
+
+## Final Payment reuses the shared checkout seam and commits pending delivery with settlement
+
+**Id:** 1feeb702-f1db-43ff-b097-79e3df1b9c0e
+**Type:** decision
+**Status:** active
+**Evidence:** inferred
+**Source:** dev/specs/spec-04.md; dev/tickets/spec-04/ticket-04.md; dev/system-design.md; src/private-drf.ts; src/manager-dashboard.ts; tests/tdd/spec-04-ticket-04-test-03.ts; tests/tdd/spec-04-ticket-04-test-04.ts; tests/tdd/spec-04-ticket-04-test-07.ts; commits e53b9a9, 3301993, 1637203, 49cf35e, b598fac, acd2efc
+**Revisit when:** Final Payment checkout shape, settlement transaction, delivery work contract, or queue publication changes
+
+Checkout accepts either `draft_id` or `order_id` and never both; an Order-targeted checkout uses subject `final_payment:<orderId>`, requires the owning Customer, an Order in `awaiting_final_payment`, the expected version, and a positive safe-integer `final_payment_amount` from the locked Quote, and computes the spendable Wallet split. It refuses with 409 while an approved active attempt may settle. XTR or mixed funding issues an invoice and holds the Wallet portion; Wallet-only commit allocates the credit and settles in the same transaction. Settlement, whether from Wallet-only commit or a matched XTR payment event, updates the Order to `awaiting_delivery` with an incremented version, inserts Wallet spends, marks the outstanding Final Payment installment settled, and inserts one pending `delivery` work item for the Order. After commit, queue publication of the new work ID is best-effort: a publish failure is swallowed because the durable work remains pending for the periodic sweep. Payment and checkout replays apply once by existing keys and create no second pending delivery, and history shows payment settled with delivery pending rather than delivered.
+
+**Reason:** specification 04, its ticket, and the design require reusing Specification 03 checkout for XTR, Wallet-only, and mixed settlement, enabling Final Payment only after readiness, committing settlement and pending delivery together, and producing one durable pending delivery despite payment replay or queue publish failure. Writing the delivery work row in the settlement transaction prevents a paid Order with no scheduled delivery, while best-effort publication lets payment acknowledgement succeed when the queue is temporarily unavailable and relies on the periodic sweep; keeping release in a separate work item preserves the distinction between settlement and delivery evidence. The checkout reuse, funding modes, atomic pending delivery, and replay safety are confirmed by the specification, design, and ticket; the shared endpoint switch, work-item shape, and swallowed publish failure are inferred from the implementation and tests.
+
+**Rejected alternatives (inferred):** add a separate Final Payment checkout endpoint, publish delivery only through the queue without a durable row, or fail or roll back settlement when queue publication fails. A separate endpoint would fork split, eligibility, and deduplication behavior, queue-only delivery loses the work item on publish failure, and failing settlement after the payment committed would leave a charged Order without the pending delivery the design requires.
+
+## Verified stale Final Payment charges record compensation rather than being dropped
+
+**Id:** 5f63fd6c-9ac2-4b1b-8dae-bec4e1e66769
+**Type:** decision
+**Status:** active
+**Evidence:** inferred
+**Source:** dev/specs/spec-04.md; dev/tickets/spec-04/ticket-04.md; dev/system-design.md; src/private-drf.ts; tests/tdd/spec-04-ticket-04-test-05.ts; commits bd7b24d, 757d2f0
+**Revisit when:** Non-Deposit late-charge policy, stale compensation triggers, or Final Payment attempt lifecycle changes
+
+When a matched `final_payment:<orderId>` XTR charge arrives after the shared non-Deposit approval and grace windows, or after the payer's active association is gone, payment ingestion records `compensation_recorded` with a pending refund request and attempt for the original payer. It does not settle the Final Payment, transition the Order, consume Wallet holds, or create pending delivery, and replay adds no second compensation. Other non-Deposit subjects outside reconciliation still become `not_applicable`.
+
+**Reason:** ticket-04 and the design require compensation for verified stale Final Payment charges, and the design requires any verified charge that cannot settle its intended subject to enter reconciliation or refund with its original payer instead of being dropped or spent. A stale Final Payment follows account-transfer or timing races on a real charge for an already-paid Order, so losing it would leave the Customer with no refund path; refusing to settle preserves Order eligibility and prevents unpaid release. The compensation requirement is confirmed by the specification, design, and ticket; applying it to the subject outside the reconciliation flag and preserving `not_applicable` for other subjects are inferred from the implementation and tests.
+
+**Rejected alternatives (inferred):** mark a stale Final Payment `not_applicable`, settle it despite the window or revoked association, or consume its Wallet holds. Dropping a verified charge leaves real money without a refund record, late settlement bypasses the timing policy, and consuming holds would spend the Customer's credit without settling the obligation.
+
 ## Approved Deposit cannot be replaced during its settlement window
 
 **Id:** 10433b74-9d9a-42cc-92e3-ace6498f9fa5

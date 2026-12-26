@@ -37,6 +37,8 @@ name: index
 
 ## D
 
+- [Deliverable release](deliverable-release.md) — validated private-archive Deliverable versions, explicit readiness selection, and durable Persian readiness notices
+
 ## E
 
 ## F
@@ -73,7 +75,7 @@ name: index
 
 ## P
 
-- [Paid outcomes](paid-outcomes.md) — fail-closed pre-checkout eligibility and replay, membership-independent payment event ingestion, charge-ID deduplication, atomic Deposit settlement with approved replacement guard and post-lock stale compensation, shared non-Deposit timing and subject dispatch, and Telegram reconciliation of missed charges with review evidence
+- [Paid outcomes](paid-outcomes.md) — fail-closed pre-checkout eligibility and replay, membership-independent payment event ingestion, charge-ID deduplication, atomic Deposit settlement with approved replacement guard and post-lock stale compensation, shared non-Deposit timing and subject dispatch, locked Final Payment settlement with pending delivery and stale-charge compensation, and Telegram reconciliation of missed charges with review evidence
 - [Pricing](pricing.md) — seeded catalog terms, flat-price sentinel, independent Degree prices, and offer/Quote locking
 - [Private ingress](private-ingress.md) — workload-credential isolation, per-actor limits, and fail-closed outcomes
 - [Private staging](private-staging.md) — content-validated source download, bounded DOCX checks, post-download recheck, staged-bytes cleanup on discard, expiry and expired-draft replacement, SAV metadata record validation, and open VPS-staging storage question
