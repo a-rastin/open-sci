@@ -1008,6 +1008,14 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
         content_type: string;
         byte_length: number;
       }>("select id, content_type, byte_length from order_files where order_id = $1 order by created_at, id", [orderId]);
+      const deliverableRows = await database.query<{
+        version: number | string;
+        package_name: string;
+        archive_file_id: string;
+      }>(
+        "select version, package_name, archive_file_id from deliverables where order_id = $1 order by version, id",
+        [orderId],
+      );
       const attemptRows = await database.query<{
         id: string;
         work_id: string;
@@ -1018,6 +1026,14 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
         created_at: Date | string;
       }>(
         "select da.id, da.work_id, da.destination_chat_id, da.archive_file_id, da.status, da.telegram_message_id, da.created_at from delivery_attempts da join work_items wi on wi.id = da.work_id where wi.order_id = $1 order by da.created_at, da.id",
+        [orderId],
+      );
+      const referralRewardRows = await database.query<{
+        amount: number | string;
+        referrer_customer_id: string;
+        delivered_at: Date | string;
+      }>(
+        "select amount, referrer_customer_id, delivered_at from referral_rewards where order_id = $1",
         [orderId],
       );
       const deliveryProblems: Array<{ reason: string }> = [];
@@ -1082,6 +1098,21 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
             content_type: file.content_type,
             byte_length: Number(file.byte_length),
           })),
+          deliverables: deliverableRows.rows.map((deliverable) => ({
+            version: Number(deliverable.version),
+            package_name: deliverable.package_name,
+            archive_file_id: deliverable.archive_file_id,
+          })),
+          referral_reward: referralRewardRows.rows[0]
+            ? {
+                amount: Number(referralRewardRows.rows[0].amount),
+                referrer_customer_id:
+                  referralRewardRows.rows[0].referrer_customer_id,
+                delivered_at: new Date(
+                  referralRewardRows.rows[0].delivered_at,
+                ).toISOString(),
+              }
+            : null,
           delivery_attempts: attemptRows.rows.map((attempt) => ({
             id: attempt.id,
             work_id: attempt.work_id,
