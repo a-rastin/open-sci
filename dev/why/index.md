@@ -67,6 +67,7 @@ name: index
 
 - [Manager operations](manager-operations.md) — permissioned and audited Manager reads, server-side redaction with independent statuses, fresh-TOTP price changes, and named-action field rejection
 - [Manager recovery](manager-recovery.md) — fresh TOTP, shared transfer guards, and redacted recovery audit
+- [Manager reporting](manager-reporting.md) — confirmed-event XTR receipts with separate Top-Ups, delivery-period sales split by funding source, separately timed refund adjustments, and commerce-scoped explicit periods
 
 ## N
 
