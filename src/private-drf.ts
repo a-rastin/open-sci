@@ -1699,8 +1699,8 @@ export function createPrivateDrfHandler({
               return false;
             }
             await tx.query(
-              "update delivery_attempts set status = 'succeeded', telegram_message_id = $2 where id = $1 and status = 'in_flight' returning id",
-              [attemptId, Number(result.result?.message_id)],
+              "update delivery_attempts set status = 'succeeded', telegram_message_id = $2, evidence = $3::jsonb where id = $1 and status = 'in_flight' returning id",
+              [attemptId, Number(result.result?.message_id), JSON.stringify(result.result)],
             );
             const updatedOrder = await tx.query<{ id: string }>(
               "update orders set status = 'delivered', version = version + 1, first_delivered_at = coalesce(first_delivered_at, $2), free_revision_closes_at = coalesce(free_revision_closes_at, $3) where id = $1 and status = 'awaiting_delivery' returning id",
