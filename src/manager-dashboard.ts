@@ -4232,6 +4232,58 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
     }
   };
 
+  const handleAuditView = async (request: Request): Promise<Response> => {
+    const token = readCookie(request, "manager_session");
+    const session = token ? sessions.get(token) : undefined;
+    const currentTime = now().getTime();
+    if (
+      session &&
+      (currentTime - session.lastActivityAt >= IDLE_TIMEOUT_MS || currentTime - session.signedInAt >= ABSOLUTE_TIMEOUT_MS)
+    ) {
+      if (token) sessions.delete(token);
+      return new Response(null, { status: 401 });
+    }
+    const manager = session ? managers.find((candidate) => candidate.name === session.name) : undefined;
+    if (!manager) {
+      return new Response(null, { status: 401 });
+    }
+    session.lastActivityAt = currentTime;
+
+    if (!manager.permissions?.includes("audit")) {
+      return new Response(null, { status: 403 });
+    }
+    if (!database) {
+      return new Response(null, { status: 503 });
+    }
+
+    try {
+      await ensureOrderAccessSchema();
+      await database.query(
+        "insert into audit_entries (manager, role, target, reason, created_at) values ($1, $2, $3, $4, $5)",
+        [manager.name, "audit", "audit_view", "audit_view_read", now()],
+      );
+      const rows = await database.query<{
+        manager: string;
+        role: string;
+        target: string;
+        reason: string;
+        created_at: Date | string;
+      }>("select manager, role, target, reason, created_at from audit_entries order by id");
+      return Response.json({
+        outcome: "audit_view_read",
+        entries: rows.rows.map((row) => ({
+          manager: row.manager,
+          role: row.role,
+          target: row.target,
+          reason: row.reason,
+          created_at: new Date(row.created_at).toISOString(),
+        })),
+      });
+    } catch {
+      return new Response(null, { status: 503 });
+    }
+  };
+
   const handleDashboardRequest = async (request: Request): Promise<Response> => {
     const url = new URL(request.url);
 
@@ -4325,6 +4377,10 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
 
     if (request.method === "POST" && url.pathname === "/managers/gift-codes") {
       return database ? handleGiftCodes(request) : new Response(null, { status: 503 });
+    }
+
+    if (request.method === "GET" && url.pathname === "/managers/audit") {
+      return database ? handleAuditView(request) : new Response(null, { status: 503 });
     }
 
     if (
