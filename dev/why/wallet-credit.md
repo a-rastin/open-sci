@@ -45,3 +45,18 @@ Spendable balance subtracts both `wallet_spends` and active `wallet_holds` from 
 
 **Rejected alternatives (inferred):** trust the displayed split at commit time, or always issue a Telegram invoice for the full Deposit and rely on later credit. Trusting a stale split could charge the old XTR amount after spendable credit changed, and invoicing the full Deposit would charge externally for credit the Customer chose to spend.
 
+## Wallet refunds issue append-only compensating credits in reverse spend order without converting to XTR
+
+**Id:** 6a64b732-6b56-4a2b-a9d4-60d273bcd877
+**Type:** decision
+**Status:** active
+**Evidence:** inferred
+**Source:** dev/specs/spec-03.md; dev/tickets/spec-03/ticket-04.md; dev/system-architecture.md; dev/system-design.md; src/manager-dashboard.ts; tests/tdd/spec-03-ticket-04-test-02.ts; tests/tdd/spec-03-ticket-04-test-04.ts; commits 5cba8dd, aa26eb1
+**Revisit when:** refund allocation, Wallet grant categories, or XTR and Wallet refund coupling changes
+
+`refund-wallet` refunds up to the Order's original settled `wallet_spends` minus prior `wallet_refund_allocations`, independently of whether an XTR charge is refunded. It writes append-only compensating `wallet_grants` rows carrying each original grant's source and links them through `wallet_refund_allocations` to the original spend; original spends are never deleted or reduced. Refund allocations reverse the original spend order: Top-Up allocations before Gift Code and Referral Reward, newest `created_at` first with descending stable ID ties. Wallet refunds settle locally, create no refund attempt, and make no Telegram call; an amount above the remaining settled Wallet portion returns 409, and concurrent or replayed requests are additionally guarded by the expected Order version.
+
+**Reason:** spec-03 and ticket-04 require source-preserving append-only compensating credits, independent partial Wallet refunds up to the remaining settled Wallet portion, reverse spend order for an aggregate partial refund, and never converting Wallet Credit to XTR. Append-only entries preserve the original funding categories and spend history, and local settlement reflects that Wallet Credit is internal rather than an external charge. The specification does not record why reverse spend order was chosen rather than forward order; mirroring the spend sequence and unwinding the most recently consumed allocations first is inferred from the implementation and tests.
+
+**Rejected alternatives (inferred):** mutate or delete original spends, refund in forward spend order, or pay Wallet Credit out as XTR or as a generic or Top-Up grant. Mutating original spends loses funding provenance, converting internal credit to XTR creates external value from non-withdrawable credit, and replacing the source category destroys the funding distinction the ticket requires preserved.
+

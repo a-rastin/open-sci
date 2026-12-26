@@ -80,6 +80,8 @@ name: index
 
 ## R
 
+- [Refunds](refunds.md) — full-charge original-payer XTR refunds, persisted attempts with ambiguous review, and separate redacted refund status
+
 ## S
 
 - [Shop routing](shop-routing.md) — destination routing, active-association gating, and fail-closed authorization checks
@@ -94,7 +96,7 @@ name: index
 
 ## W
 
-- [Wallet credit](wallet-credit.md) — separate XTR-only Top-Up subject granting equal credit on settlement, promotional-first allocations with mixed-payment holds, and revalidated checkout splits
+- [Wallet credit](wallet-credit.md) — separate XTR-only Top-Up subject granting equal credit on settlement, promotional-first allocations with mixed-payment holds, revalidated checkout splits, and source-preserving partial refunds
 
 ## X
 
