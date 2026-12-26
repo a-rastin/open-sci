@@ -764,6 +764,18 @@ const allocateWalletCredit = async (
   return remaining === 0 ? allocations : null;
 };
 
+const resolveReferrerCustomerId = async (
+  tx: Tx,
+  actorTelegramId: number,
+  customerId: string,
+): Promise<string | null> => {
+  const referrer = await tx.query<{ referrer_customer_id: string }>(
+    "select referrer_customer_id from referrals where referred_telegram_id = $1 and referred_customer_id = $2",
+    [actorTelegramId, customerId],
+  );
+  return referrer.rows[0]?.referrer_customer_id ?? null;
+};
+
 const normalizePhone = (raw: unknown): string | null => {
   if (typeof raw !== "string") {
     return null;
@@ -903,8 +915,10 @@ const SCHEMA = `
     service text not null,
     status text not null,
     quote jsonb not null,
+    referrer_customer_id text references customers(id),
     created_at timestamptz not null default now()
   );
+  alter table orders add column if not exists referrer_customer_id text references customers(id);
   create table if not exists installment_payments (
     id text primary key,
     order_id text not null references orders(id),
@@ -3108,6 +3122,11 @@ export function createPrivateDrfHandler({
               return { status: 409, outcome: "conflict" };
             }
             const orderId = randomUUID();
+            const referrerCustomerId = await resolveReferrerCustomerId(
+              tx,
+              actorId,
+              customerId,
+            );
             for (const allocation of allocations) {
               await tx.query(
                 "insert into wallet_spends (id, customer_id, order_id, grant_id, amount, created_at) values ($1, $2, $3, $4, $5, $6)",
@@ -3122,13 +3141,14 @@ export function createPrivateDrfHandler({
               );
             }
             await tx.query(
-              "insert into orders (id, customer_id, draft_id, service, status, quote, created_at) values ($1, $2, $3, $4, 'awaiting_manager_acceptance', $5::jsonb, $6)",
+              "insert into orders (id, customer_id, draft_id, service, status, quote, referrer_customer_id, created_at) values ($1, $2, $3, $4, 'awaiting_manager_acceptance', $5::jsonb, $6, $7)",
               [
                 orderId,
                 customerId,
                 draftId,
                 row.service,
                 JSON.stringify(quote),
+                referrerCustomerId,
                 now(),
               ],
             );
@@ -3811,6 +3831,11 @@ export function createPrivateDrfHandler({
               return markInapplicable();
             }
             const orderId = randomUUID();
+            const referrerCustomerId = await resolveReferrerCustomerId(
+              tx,
+              actorId,
+              attempt.customer_id,
+            );
             for (const hold of holds.rows) {
               await tx.query(
                 "insert into wallet_spends (id, customer_id, order_id, grant_id, amount, created_at) values ($1, $2, $3, $4, $5, $6)",
@@ -3831,13 +3856,14 @@ export function createPrivateDrfHandler({
               );
             }
             await tx.query(
-              "insert into orders (id, customer_id, draft_id, service, status, quote, created_at) values ($1, $2, $3, $4, 'awaiting_manager_acceptance', $5::jsonb, $6)",
+              "insert into orders (id, customer_id, draft_id, service, status, quote, referrer_customer_id, created_at) values ($1, $2, $3, $4, 'awaiting_manager_acceptance', $5::jsonb, $6, $7)",
               [
                 orderId,
                 attempt.customer_id,
                 attempt.draft_id,
                 draft.service,
                 JSON.stringify(quote),
+                referrerCustomerId,
                 now(),
               ],
             );
