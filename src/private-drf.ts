@@ -1608,8 +1608,12 @@ export function createPrivateDrfHandler({
               },
             );
           } catch {
+            await database.query(
+              "update work_items set status = 'review' where id = $1 and status = 'in_progress' returning id",
+              [body.work_id],
+            );
             return Response.json(
-              { outcome: "dependency_unavailable" },
+              { outcome: "delivery_review" },
               { status: 503 },
             );
           }
