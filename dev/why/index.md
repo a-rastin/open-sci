@@ -38,6 +38,7 @@ name: index
 ## D
 
 - [Deliverable release](deliverable-release.md) — validated private-archive Deliverable versions, explicit readiness selection, durable Persian readiness notices, claimed delivery attempts, and matched Telegram receipt evidence
+- [Delivery recovery](delivery-recovery.md) — fresh-TOTP audited retry, checksum-matched archive repair, and ambiguous-send resolution without recharge
 
 ## E
 
