@@ -104,3 +104,33 @@ An applicable successful charge rechecks attempt, payer, amount, subject, and li
 **Reason:** the ticket requires using database transition time after locks so an expired or discarded draft cannot be confirmed by a late webhook, and requires atomic movement of confirmed intake plus durable evidence of every verified charge. Persisting an inapplicable charge preserves the payer and charge ID for later refund or reconciliation without reviving discarded intake or consuming Wallet Credit.
 
 **Rejected alternative (inferred):** decide expiry or draft liveness from webhook arrival time, resurrect a discarded draft to accept the payment, or discard charges that do not match a live attempt. Those alternatives would let stale or duplicate obligations confirm, or would leave a real Telegram charge with no record for compensation.
+
+## Non-Deposit charge subjects share a 15-minute approval window and conditional settlement grace
+
+**Id:** 0776eba0-63cc-4d14-a1d2-f6b586bdcc87
+**Type:** decision
+**Status:** active
+**Evidence:** inferred
+**Source:** dev/specs/spec-03.md; dev/tickets/spec-03/ticket-03.md; src/private-drf.ts; tests/tdd/spec-03-ticket-03-test-03.ts; tests/tdd/spec-03-ticket-03-test-04.ts; commits 5aa45a1, 7ef621b, 200dddf
+**Revisit when:** settlement timing policy or the shared charge-subject interface changes
+
+Top-Up, Final Payment, and Paid Revision attempts use one non-Deposit timing policy: new pre-checkout approval is allowed only within 15 minutes of attempt issuance, and an already approved attempt may settle through the additional five-minute grace only while the payer still has an active association and the attempt remains eligible; an unapproved attempt cannot use the grace window. A Deposit keeps the draft-expiry cap and cannot extend past the cutoff. While an approved active Top-Up is inside its approval-plus-grace window, starting another Top-Up returns 409 `conflict` and releases the start key, so no new invoice replaces an approved attempt during its settlement window.
+
+**Reason:** spec-03 and ticket-03 require new approval to close after 15 minutes for non-Deposit subjects, an already approved attempt to settle through five additional minutes only while eligible, and no replacement invoice while an approved attempt may still settle. The grace window avoids failing a payment already approved near the deadline, while the replacement guard prevents producing a second charge for the same Top-Up during that window. The unified timing constants and the blocking query shape are inferred from the implementation and tests.
+
+**Rejected alternatives (inferred):** apply the Deposit draft-expiry rule to every subject, keep approval open indefinitely, or allow a new Top-Up invoice while an approved attempt is settling. Non-Deposit subjects have no live draft cutoff, indefinite approval weakens time-bounded eligibility, and replacing an approved attempt could charge twice for one Top-Up.
+
+## Non-Deposit settlement dispatches by charge subject and defers lifecycle guards to later specs
+
+**Id:** 43670ca9-79f3-4fa9-8f0f-d9e5bf1e6e27
+**Type:** decision
+**Status:** active
+**Evidence:** inferred
+**Source:** dev/specs/spec-03.md; dev/tickets/spec-03/ticket-03.md; src/private-drf.ts; tests/tdd/spec-03-ticket-03-test-04.ts; commits 5aa45a1, 2f18bad
+**Revisit when:** Specification 04 or 05 implements production Final Payment or Paid Revision lifecycle guards
+
+The shared settlement path recognizes non-Deposit subjects after checking attempt state, payer, amount, active association, and timing: `topup:<attemptId>` grants Wallet Credit; `final_payment:<orderId>` requires an Order owned by the Customer and marks its outstanding Final Payment installment settled; `paid_revision:<...>` marks the attempt and payment event settled without a local Order or installment change. Any other subject or missing final-payment Order is recorded as `not_applicable`. Production readiness and lifecycle guards for Final Payment and Paid Revision remain with Specifications 04 and 05.
+
+**Reason:** ticket-03 requires one settlement interface across Deposit, Top-Up, Final Payment, and Paid Revision and asks this ticket to verify non-Deposit timing with controlled eligibility while explicitly leaving production lifecycle guards to later specifications. Dispatching by subject keeps the existing single-charge settlement path rather than duplicating webhook ingestion, while marking unmatched targets `not_applicable` preserves the charge for compensation instead of crediting or ordering wrongly.
+
+**Rejected alternatives (inferred):** implement Final Payment and Paid Revision lifecycle rules early inside this ticket, or add separate settlement endpoints per subject. Early guards would preempt Specifications 04 and 05, and separate endpoints would fragment charge deduplication, idempotency, and reconciliation evidence that the common settlement interface provides.
