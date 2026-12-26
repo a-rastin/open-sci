@@ -1059,6 +1059,8 @@ export function createTelegramWebhookHandler({
           if (
             referrerMatch &&
             Number.isSafeInteger(referrerId) &&
+            referrerId > 0 &&
+            referrerId !== message.from.id &&
             privateDrfBaseUrl &&
             workloadCredential
           ) {
