@@ -930,10 +930,12 @@ const SCHEMA = `
   create table if not exists wallet_spends (
     id text primary key,
     customer_id text not null references customers(id),
+    order_id text,
     grant_id text not null references wallet_grants(id),
     amount integer not null,
     created_at timestamptz not null default now()
   );
+  alter table wallet_spends add column if not exists order_id text;
   create table if not exists wallet_holds (
     id text primary key,
     customer_id text not null references customers(id),
@@ -2939,19 +2941,20 @@ export function createPrivateDrfHandler({
               await releaseCommitKey();
               return { status: 409, outcome: "conflict" };
             }
+            const orderId = randomUUID();
             for (const allocation of allocations) {
               await tx.query(
-                "insert into wallet_spends (id, customer_id, grant_id, amount, created_at) values ($1, $2, $3, $4, $5)",
+                "insert into wallet_spends (id, customer_id, order_id, grant_id, amount, created_at) values ($1, $2, $3, $4, $5, $6)",
                 [
                   randomUUID(),
                   customerId,
+                  orderId,
                   allocation.grant_id,
                   allocation.amount,
                   now(),
                 ],
               );
             }
-            const orderId = randomUUID();
             await tx.query(
               "insert into orders (id, customer_id, draft_id, service, status, quote, created_at) values ($1, $2, $3, $4, 'awaiting_manager_acceptance', $5::jsonb, $6)",
               [
@@ -3585,12 +3588,14 @@ export function createPrivateDrfHandler({
             ) {
               return markInapplicable();
             }
+            const orderId = randomUUID();
             for (const hold of holds.rows) {
               await tx.query(
-                "insert into wallet_spends (id, customer_id, grant_id, amount, created_at) values ($1, $2, $3, $4, $5)",
+                "insert into wallet_spends (id, customer_id, order_id, grant_id, amount, created_at) values ($1, $2, $3, $4, $5, $6)",
                 [
                   randomUUID(),
                   attempt.customer_id,
+                  orderId,
                   hold.grant_id,
                   Number(hold.amount),
                   now(),
@@ -3603,7 +3608,6 @@ export function createPrivateDrfHandler({
                 [attempt.id],
               );
             }
-            const orderId = randomUUID();
             await tx.query(
               "insert into orders (id, customer_id, draft_id, service, status, quote, created_at) values ($1, $2, $3, $4, 'awaiting_manager_acceptance', $5::jsonb, $6)",
               [
