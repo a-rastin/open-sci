@@ -252,6 +252,8 @@ const FILE_ANSWER_STEPS = new Set([
 ]);
 
 const MAX_SOURCE_FILE_BYTES = 20 * 1024 * 1024;
+const NON_DEPOSIT_APPROVAL_WINDOW_MS = 15 * 60 * 1000;
+const NON_DEPOSIT_SETTLEMENT_GRACE_MS = 5 * 60 * 1000;
 const DOCX_MIME =
   "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
 const XLSX_MIME =
@@ -1177,8 +1179,8 @@ export function createPrivateDrfHandler({
       try {
         await ensureSchema();
         const association = await database.query<{ customer_id: string }>(
-          "select customer_id from customer_associations where telegram_id = $1 and active = true",
-          [actorId],
+          "select customer_id from customer_associations where telegram_id = $1 and (active = true or $2 = 'read-wallet') order by active desc limit 1",
+          [actorId, body.action],
         );
         if (association.rows.length === 0) {
           return Response.json({ outcome: "forbidden" }, { status: 403 });
@@ -1349,6 +1351,20 @@ export function createPrivateDrfHandler({
                   outcome: stored.outcome ?? "conflict",
                   invoice: parseInvoice(attempt.rows[0].invoice),
                 };
+              }
+              const blocking = await tx.query(
+                "select 1 from settlement_attempts a join pre_checkout_decisions d on d.attempt_id = a.payload_token and d.approved = true where a.customer_id = $1 and a.status = 'active' and a.subject like 'topup:%' and $2::timestamptz <= a.created_at + ($3 * interval '1 millisecond') limit 1",
+                [
+                  customerId,
+                  now(),
+                  NON_DEPOSIT_APPROVAL_WINDOW_MS + NON_DEPOSIT_SETTLEMENT_GRACE_MS,
+                ],
+              );
+              if (blocking.rows.length > 0) {
+                await tx.query("delete from idempotency_keys where idempotency_key = $1", [
+                  idempotencyKey,
+                ]);
+                return { status: 409, outcome: "conflict" };
               }
               const attemptId = randomUUID();
               const payloadToken = randomBytes(18).toString("base64url");
@@ -2474,13 +2490,14 @@ export function createPrivateDrfHandler({
             const settlement = await tx.query<{
               customer_id: string;
               draft_id: string;
+              subject: string;
               payer_telegram_id: number | string;
               funding: string;
               amount: number | string;
               status: string;
               created_at: Date | string;
             }>(
-              "select customer_id, draft_id, payer_telegram_id, funding, amount, status, created_at from settlement_attempts where payload_token = $1",
+              "select customer_id, draft_id, subject, payer_telegram_id, funding, amount, status, created_at from settlement_attempts where payload_token = $1",
               [payload],
             );
             if (settlement.rows.length > 0) {
@@ -2491,19 +2508,25 @@ export function createPrivateDrfHandler({
                 "select 1 from customer_associations where customer_id = $1 and telegram_id = $2 and active = true",
                 [row.customer_id, actorId],
               );
-              const draft = await tx.query<{ expires_at: Date | string }>(
-                "select expires_at from order_drafts where id = $1 and customer_id = $2",
-                [row.draft_id, row.customer_id],
-              );
+              const isDeposit = row.subject.startsWith("deposit:");
+              const draft = isDeposit
+                ? await tx.query<{ expires_at: Date | string }>(
+                    "select expires_at from order_drafts where id = $1 and customer_id = $2",
+                    [row.draft_id, row.customer_id],
+                  )
+                : null;
               eligible =
                 row.status === "active" &&
                 row.funding === "xtr" &&
                 Number(row.payer_telegram_id) === actorId &&
                 Number(row.amount) === amount &&
                 association.rows.length > 0 &&
-                draft.rows.length > 0 &&
-                nowMs <= createdAt + 15 * 60 * 1000 &&
-                nowMs < new Date(draft.rows[0].expires_at).getTime();
+                nowMs <= createdAt + NON_DEPOSIT_APPROVAL_WINDOW_MS &&
+                (isDeposit
+                  ? draft !== null &&
+                    draft.rows.length > 0 &&
+                    nowMs < new Date(draft.rows[0].expires_at).getTime()
+                  : true);
             } else {
               const commerce = await tx.query(
                 "select 1 from commerce_attempts a join customer_associations ca on ca.customer_id = a.customer_id and ca.telegram_id = $2 and ca.active = true where a.id = $1 and a.status = 'unpaid' and a.payer_telegram_id = $2",
@@ -3001,8 +3024,9 @@ export function createPrivateDrfHandler({
               funding: string;
               amount: number | string;
               status: string;
+              created_at: Date | string;
             }>(
-              "select id, customer_id, draft_id, subject, payer_telegram_id, funding, amount, status from settlement_attempts where payload_token = $1 for update",
+              "select id, customer_id, draft_id, subject, payer_telegram_id, funding, amount, status, created_at from settlement_attempts where payload_token = $1 for update",
               [payload],
             );
             const attempt = attempts.rows[0];
@@ -3021,6 +3045,32 @@ export function createPrivateDrfHandler({
               Number(attempt.amount) !== totalAmount
             ) {
               return markInapplicable();
+            }
+            if (!attempt.subject.startsWith("deposit:")) {
+              const nowMs = now().getTime();
+              const createdAt = new Date(attempt.created_at).getTime();
+              const approved = await tx.query(
+                "select 1 from pre_checkout_decisions where attempt_id = $1 and approved = true",
+                [payload],
+              );
+              const association = await tx.query(
+                "select 1 from customer_associations where customer_id = $1 and telegram_id = $2 and active = true",
+                [attempt.customer_id, actorId],
+              );
+              const withinApprovalWindow =
+                nowMs <= createdAt + NON_DEPOSIT_APPROVAL_WINDOW_MS;
+              const withinGraceWindow =
+                nowMs <=
+                  createdAt +
+                    NON_DEPOSIT_APPROVAL_WINDOW_MS +
+                    NON_DEPOSIT_SETTLEMENT_GRACE_MS &&
+                approved.rows.length > 0;
+              if (
+                association.rows.length === 0 ||
+                (!withinApprovalWindow && !withinGraceWindow)
+              ) {
+                return markInapplicable();
+              }
             }
             if (attempt.subject === `topup:${attempt.id}`) {
               await tx.query(
