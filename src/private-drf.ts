@@ -1076,6 +1076,16 @@ const SCHEMA = `
     delivered_at timestamptz not null,
     created_at timestamptz not null default now()
   );
+  create table if not exists revision_requests (
+    id text primary key,
+    order_id text not null references orders(id),
+    status text not null default 'open',
+    content text not null,
+    content_version integer not null default 1,
+    submitted_at timestamptz not null,
+    created_at timestamptz not null default now()
+  );
+  create unique index if not exists revision_requests_open_unique on revision_requests(order_id) where status = 'open';
 `;
 
 export const addOneTehranMonth = (instant: Date): Date => {
@@ -1418,6 +1428,7 @@ export function createPrivateDrfHandler({
         url.pathname !== "/private/v1/orders/status" &&
         url.pathname !== "/private/v1/orders/history" &&
         url.pathname !== "/private/v1/orders/title" &&
+        url.pathname !== "/private/v1/revision-requests" &&
         url.pathname !== "/private/v1/wallet" &&
         url.pathname !== "/private/v1/referrals" &&
         url.pathname !== "/private/v1/work/sweep" &&
@@ -5003,6 +5014,96 @@ export function createPrivateDrfHandler({
       }
     }
 
+    if (url.pathname === "/private/v1/revision-requests") {
+      let body: VerifyContactBody & { content?: unknown };
+      try {
+        body = (await request.json()) as VerifyContactBody & { content?: unknown };
+      } catch {
+        return Response.json({ outcome: "invalid_request" }, { status: 422 });
+      }
+      const actorId = body.actor?.telegram_id;
+      if (
+        body.action !== "submit-revision-request" ||
+        typeof actorId !== "number" ||
+        !Number.isSafeInteger(actorId) ||
+        body.chat?.type !== "private" ||
+        typeof body.order_id !== "string" ||
+        body.order_id.length === 0 ||
+        typeof body.content !== "string" ||
+        body.content.trim().length === 0
+      ) {
+        return Response.json({ outcome: "invalid_request" }, { status: 422 });
+      }
+      if (body.chat?.id !== actorId) {
+        return Response.json({ outcome: "forbidden" }, { status: 403 });
+      }
+      try {
+        await ensureSchema();
+        const association = await database.query<{ customer_id: string }>(
+          "select customer_id from customer_associations where telegram_id = $1 and active = true",
+          [actorId],
+        );
+        if (association.rows.length === 0) {
+          return Response.json({ outcome: "forbidden" }, { status: 403 });
+        }
+        const customerId = association.rows[0].customer_id;
+        const result = await database.transaction(async (tx) => {
+          const rows = await tx.query<{
+            id: string;
+            first_delivered_at: Date | string | null;
+          }>(
+            "select id, first_delivered_at from orders where id = $1 and customer_id = $2 for update",
+            [body.order_id, customerId],
+          );
+          const order = rows.rows[0];
+          if (!order) {
+            return { status: 404, outcome: "not_found" as const };
+          }
+          if (!order.first_delivered_at) {
+            return { status: 409, outcome: "order_not_delivered" as const };
+          }
+          const inserted = await tx.query<{
+            id: string;
+            order_id: string;
+            status: string;
+            content: string;
+            content_version: number | string;
+            submitted_at: Date | string;
+          }>(
+            "insert into revision_requests (id, order_id, status, content, content_version, submitted_at) values ($1, $2, 'open', $3, 1, $4) returning id, order_id, status, content, content_version, submitted_at",
+            [randomUUID(), order.id, body.content, now()],
+          );
+          const revision = inserted.rows[0];
+          return {
+            status: 200,
+            outcome: "revision_request_submitted" as const,
+            revision_request: {
+              id: revision.id,
+              order_id: revision.order_id,
+              status: revision.status,
+              content: revision.content,
+              content_version: Number(revision.content_version),
+              submitted_at: new Date(revision.submitted_at).toISOString(),
+            },
+          };
+        });
+        return Response.json(
+          {
+            outcome: result.outcome,
+            ...("revision_request" in result
+              ? { revision_request: result.revision_request }
+              : {}),
+          },
+          { status: result.status },
+        );
+      } catch {
+        return Response.json(
+          { outcome: "dependency_unavailable" },
+          { status: 503 },
+        );
+      }
+    }
+
     if (url.pathname === "/private/v1/orders/history") {
       let body: VerifyContactBody;
       try {
@@ -5051,6 +5152,27 @@ export function createPrivateDrfHandler({
             amount: Number(row.amount),
           }));
         };
+        const loadRevisionRequests = async (orderId: string) => {
+          const rows = await database.query<{
+            id: string;
+            order_id: string;
+            status: string;
+            content: string;
+            content_version: number | string;
+            submitted_at: Date | string;
+          }>(
+            "select id, order_id, status, content, content_version, submitted_at from revision_requests where order_id = $1 order by submitted_at, id",
+            [orderId],
+          );
+          return rows.rows.map((row) => ({
+            id: row.id,
+            order_id: row.order_id,
+            status: row.status,
+            content: row.content,
+            content_version: Number(row.content_version),
+            submitted_at: new Date(row.submitted_at).toISOString(),
+          }));
+        };
         const toOrderView = async (row: {
           id: string;
           service: string;
@@ -5071,6 +5193,7 @@ export function createPrivateDrfHandler({
           quote: parseJsonValue(row.quote) ?? {},
           intake: parseJsonValue(row.intake) ?? {},
           installments: await loadInstallments(row.id),
+          revision_requests: await loadRevisionRequests(row.id),
           accepted_at: row.accepted_at
             ? new Date(row.accepted_at).toISOString()
             : null,

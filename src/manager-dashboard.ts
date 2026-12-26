@@ -236,6 +236,16 @@ const ORDER_ACCESS_SCHEMA = `
     evidence jsonb,
     created_at timestamptz not null default now()
   );
+  create table if not exists revision_requests (
+    id text primary key,
+    order_id text not null references orders(id),
+    status text not null default 'open',
+    content text not null,
+    content_version integer not null default 1,
+    submitted_at timestamptz not null,
+    created_at timestamptz not null default now()
+  );
+  create unique index if not exists revision_requests_open_unique on revision_requests(order_id) where status = 'open';
 `;
 
 const DELIVERABLE_PACKAGES: Record<string, { packageName: string; members: string[] }> = {
@@ -1036,6 +1046,17 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
           }
         }
       }
+      const revisionRows = await database.query<{
+        id: string;
+        order_id: string;
+        status: string;
+        content: string;
+        content_version: number | string;
+        submitted_at: Date | string;
+      }>(
+        "select id, order_id, status, content, content_version, submitted_at from revision_requests where order_id = $1 order by submitted_at, id",
+        [orderId],
+      );
       await database.query(
         "insert into audit_entries (manager, role, target, reason, created_at) values ($1, $2, $3, $4, $5)",
         [manager.name, "fulfilment", `order_detail:${orderId}`, "order_detail_read", now()],
@@ -1074,6 +1095,14 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
             created_at: new Date(attempt.created_at).toISOString(),
           })),
           delivery_problems: deliveryProblems,
+          revision_requests: revisionRows.rows.map((revision) => ({
+            id: revision.id,
+            order_id: revision.order_id,
+            status: revision.status,
+            content: revision.content,
+            content_version: Number(revision.content_version),
+            submitted_at: new Date(revision.submitted_at).toISOString(),
+          })),
           cancellation: order.cancellation_decision
             ? {
                 support_request: order.cancellation_support_request,
