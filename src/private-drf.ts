@@ -946,6 +946,23 @@ const SCHEMA = `
     status text not null default 'active',
     created_at timestamptz not null default now()
   );
+  create table if not exists refund_requests (
+    id text primary key,
+    order_id text,
+    status text not null,
+    created_at timestamptz not null default now()
+  );
+  create table if not exists refund_attempts (
+    id text primary key,
+    refund_request_id text not null references refund_requests(id),
+    telegram_charge_id text not null,
+    payer_telegram_id bigint not null,
+    amount integer not null,
+    status text not null,
+    evidence jsonb,
+    created_at timestamptz not null default now()
+  );
+  alter table refund_requests alter column order_id drop not null;
 `;
 
 const conflictResult: MutationResult = {
@@ -3504,6 +3521,28 @@ export function createPrivateDrfHandler({
               return { status: 200, outcome: "not_applicable" };
             };
             if (
+              attempt &&
+              attempt.status === "invalidated" &&
+              attempt.funding === "xtr" &&
+              Number(attempt.payer_telegram_id) === actorId &&
+              Number(attempt.amount) === totalAmount
+            ) {
+              const requestId = randomUUID();
+              await tx.query(
+                "insert into refund_requests (id, order_id, status) values ($1, null, 'requested')",
+                [requestId],
+              );
+              await tx.query(
+                "insert into refund_attempts (id, refund_request_id, telegram_charge_id, payer_telegram_id, amount, status) values ($1, $2, $3, $4, $5, 'pending')",
+                [randomUUID(), requestId, chargeId, actorId, totalAmount],
+              );
+              await tx.query(
+                "update payment_events set outcome = 'compensation_recorded' where telegram_charge_id = $1",
+                [chargeId],
+              );
+              return { status: 200, outcome: "compensation_recorded" };
+            }
+            if (
               !attempt ||
               attempt.status !== "active" ||
               attempt.funding !== "xtr" ||
@@ -3695,7 +3734,11 @@ export function createPrivateDrfHandler({
             { status: 200 },
           );
         }
-        if (result.outcome === "not_applicable" || result.outcome === "refund_recorded") {
+        if (
+          result.outcome === "not_applicable" ||
+          result.outcome === "refund_recorded" ||
+          result.outcome === "compensation_recorded"
+        ) {
           return Response.json({ outcome: result.outcome }, { status: 200 });
         }
         return Response.json({ outcome: "conflict" }, { status: 409 });
