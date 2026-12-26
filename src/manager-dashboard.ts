@@ -4868,13 +4868,17 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
         top_up_credit: number | string;
         promotional_credit: number | string;
       }>(
-        `with delivered_orders as (
-           select o.id, o.draft_id, min(da.created_at) as delivered_at
+        `with delivered_order_evidence as (
+           select o.id, o.draft_id,
+                  coalesce(o.first_delivered_at, min(da.created_at)) as delivered_at
              from orders o
              join work_items wi on wi.order_id = o.id and wi.kind = 'delivery'
              join delivery_attempts da on da.work_id = wi.id and da.status = 'succeeded'
-            where da.created_at >= $1 and da.created_at < $2
-            group by o.id, o.draft_id
+            group by o.id, o.draft_id, o.first_delivered_at
+         ),
+         delivered_orders as (
+           select * from delivered_order_evidence
+            where delivered_at >= $1 and delivered_at < $2
          ),
          order_xtr as (
            select d.id, coalesce(sum(sa.amount), 0) as direct_xtr
@@ -4916,13 +4920,17 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
         top_up_credit: number | string;
         promotional_credit: number | string;
       }>(
-        `with delivered_revisions as (
-           select rr.id, min(da.created_at) as delivered_at
+        `with delivered_revision_evidence as (
+           select rr.id,
+                  coalesce(rr.delivered_at, min(da.created_at)) as delivered_at
              from revision_requests rr
              join work_items wi on wi.revision_request_id = rr.id and wi.kind = 'revision_delivery'
              join delivery_attempts da on da.work_id = wi.id and da.status = 'succeeded'
-            where da.created_at >= $1 and da.created_at < $2
-            group by rr.id
+            group by rr.id, rr.delivered_at
+         ),
+         delivered_revisions as (
+           select * from delivered_revision_evidence
+            where delivered_at >= $1 and delivered_at < $2
          ),
          revision_wallet as (
            select ws.revision_request_id as id,
