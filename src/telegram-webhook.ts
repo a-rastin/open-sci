@@ -55,6 +55,7 @@ export function createTelegramWebhookHandler({
   privateDrfBaseUrl,
   workloadCredential,
 }: TelegramWebhookOptions) {
+  const pendingGiftCode = new Set<number>();
   return async function handleWebhook(request: Request): Promise<Response> {
     if (
       !webhookSecret ||
@@ -672,6 +673,50 @@ export function createTelegramWebhookHandler({
       }
     };
 
+    const submitGiftCode = async (
+      updateId: number,
+      chatId: number,
+      actorId: number,
+      code: string,
+    ) => {
+      if (!privateDrfBaseUrl || !workloadCredential) {
+        return;
+      }
+      let redeemed = false;
+      try {
+        const response = await fetch(`${privateDrfBaseUrl}/private/v1/wallet`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${workloadCredential}`,
+            "Idempotency-Key": `${updateId}:redeem-gift-code`,
+          },
+          body: JSON.stringify({
+            update_id: updateId,
+            action: "redeem-gift-code",
+            actor: { telegram_id: actorId },
+            chat: { id: chatId, type: "private" },
+            code,
+          }),
+        });
+        const body = (await response.json().catch(() => null)) as {
+          outcome?: string;
+        } | null;
+        redeemed = response.ok && body?.outcome === "gift_code_redeemed";
+      } catch {
+        redeemed = false;
+      }
+      if (redeemed) {
+        pendingGiftCode.delete(actorId);
+        await sendDestination(chatId, "wallet", actorId);
+      } else {
+        await callTelegram(botToken, "sendMessage", {
+          chat_id: chatId,
+          text: "کد هدیه نامعتبر است. لطفاً دوباره تلاش کنید.",
+        });
+      }
+    };
+
     if (
       callbackQuery?.data === "support" &&
       callbackQuery.message?.chat?.type === "private" &&
@@ -940,6 +985,13 @@ export function createTelegramWebhookHandler({
           draft,
           value: message.text,
         });
+      } else if (pendingGiftCode.has(message.from.id)) {
+        await submitGiftCode(
+          update.update_id,
+          message.chat.id,
+          message.from.id,
+          message.text,
+        );
       }
       return new Response(null, { status: 200 });
     }
@@ -1132,6 +1184,22 @@ export function createTelegramWebhookHandler({
             }
             await callTelegram(botToken, "sendMessage", { chat_id: chatId, text });
           }
+        }
+        return new Response(null, { status: 200 });
+      }
+      if (callbackQuery.data === "wallet:gift_code") {
+        if (await isMemberOfPublicChannel(actorId)) {
+          if (!(await hasActiveCustomerAssociation(actorId))) {
+            await sendVerificationInstructions(chatId);
+          } else {
+            pendingGiftCode.add(actorId);
+            await callTelegram(botToken, "sendMessage", {
+              chat_id: chatId,
+              text: "لطفاً کد هدیه خود را وارد کنید.",
+            });
+          }
+        } else {
+          await sendJoinInstructions(chatId);
         }
         return new Response(null, { status: 200 });
       }
