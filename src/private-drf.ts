@@ -4234,7 +4234,8 @@ export function createPrivateDrfHandler({
                 association.rows.length === 0 ||
                 (!withinApprovalWindow && !withinGraceWindow)
               ) {
-                return body.reconciliation === true
+                return body.reconciliation === true ||
+                  attempt.subject.startsWith("final_payment:")
                   ? recordCompensation()
                   : markInapplicable();
               }

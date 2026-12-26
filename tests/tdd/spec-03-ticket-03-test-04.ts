@@ -292,11 +292,13 @@ test("Final Payment and Paid Revision charge subjects share the non-Deposit 15-m
     ).toBe(ordersBefore);
 
     // One millisecond past the grace edge grants no settlement or credit for
-    // either subject, and leaves their outstanding subjects unchanged.
+    // either subject: a stale Final Payment charge is compensated while a
+    // stale Paid Revision stays not applicable, and both outstanding subjects
+    // are unchanged.
     nowMs = NOW_MS + 20 * MINUTE_MS + 1;
     expect(
       await settle("tg-charge-s03-t03-fp-past-grace-0003", fpPastGrace.payload, 500),
-    ).toBe("not_applicable");
+    ).toBe("compensation_recorded");
     expect(
       await settle("tg-charge-s03-t03-pr-past-grace-0004", prPastGrace.payload, 100),
     ).toBe("not_applicable");
