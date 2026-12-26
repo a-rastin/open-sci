@@ -2807,7 +2807,7 @@ export function createPrivateDrfHandler({
           status: string;
           amount: number | string;
         }>(
-          "select id, kind, status, amount from installment_payments where order_id = $1 order by created_at, id",
+          "select id, kind, status, amount from installment_payments where order_id = $1 order by case kind when 'deposit' then 0 when 'final_payment' then 1 else 2 end, created_at, id",
           [orderId],
         );
         return {
