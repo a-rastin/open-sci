@@ -845,6 +845,15 @@ const credentialsMatch = (authorization: string, expected: string): boolean => {
   return timingSafeEqual(suppliedDigest, expectedDigest);
 };
 
+const REVISION_SERVICE_FEES: Record<string, number> = {
+  "thesis-proposal-writing": 100,
+  "research-project-proposal-writing": 100,
+  "proposal-editing": 100,
+  "thesis-writing": 350,
+  "thesis-editing": 350,
+  "article-writing": 350,
+};
+
 const SCHEMA = `
   create table if not exists customers (
     id text primary key,
@@ -1083,8 +1092,12 @@ const SCHEMA = `
     content text not null,
     content_version integer not null default 1,
     submitted_at timestamptz not null,
+    kind text not null default 'free',
+    fee_stars integer not null default 0,
     created_at timestamptz not null default now()
   );
+  alter table revision_requests add column if not exists kind text not null default 'free';
+  alter table revision_requests add column if not exists fee_stars integer not null default 0;
   create unique index if not exists revision_requests_open_unique on revision_requests(order_id) where status = 'open';
 `;
 
@@ -5050,9 +5063,11 @@ export function createPrivateDrfHandler({
         const result = await database.transaction(async (tx) => {
           const rows = await tx.query<{
             id: string;
+            service: string;
             first_delivered_at: Date | string | null;
+            free_revision_closes_at: Date | string | null;
           }>(
-            "select id, first_delivered_at from orders where id = $1 and customer_id = $2 for update",
+            "select id, service, first_delivered_at, free_revision_closes_at from orders where id = $1 and customer_id = $2 for update",
             [body.order_id, customerId],
           );
           const order = rows.rows[0];
@@ -5062,6 +5077,23 @@ export function createPrivateDrfHandler({
           if (!order.first_delivered_at) {
             return { status: 409, outcome: "order_not_delivered" as const };
           }
+          const submittedAt = now();
+          const deliveredAt = new Date(order.first_delivered_at);
+          const closesAt = order.free_revision_closes_at
+            ? new Date(order.free_revision_closes_at)
+            : addOneTehranMonth(deliveredAt);
+          const usedFree = await tx.query(
+            "select 1 from revision_requests where order_id = $1 and kind = 'free' and status not in ('declined', 'withdrawn') limit 1",
+            [order.id],
+          );
+          const freeEligible =
+            usedFree.rows.length === 0 &&
+            submittedAt.getTime() >= deliveredAt.getTime() &&
+            submittedAt.getTime() < closesAt.getTime();
+          const kind = freeEligible ? "free" : "paid";
+          const feeStars = freeEligible
+            ? 0
+            : (REVISION_SERVICE_FEES[order.service] ?? 0);
           const inserted = await tx.query<{
             id: string;
             order_id: string;
@@ -5069,9 +5101,11 @@ export function createPrivateDrfHandler({
             content: string;
             content_version: number | string;
             submitted_at: Date | string;
+            kind: string;
+            fee_stars: number | string;
           }>(
-            "insert into revision_requests (id, order_id, status, content, content_version, submitted_at) values ($1, $2, 'open', $3, 1, $4) returning id, order_id, status, content, content_version, submitted_at",
-            [randomUUID(), order.id, body.content, now()],
+            "insert into revision_requests (id, order_id, status, content, content_version, submitted_at, kind, fee_stars) values ($1, $2, 'open', $3, 1, $4, $5, $6) returning id, order_id, status, content, content_version, submitted_at, kind, fee_stars",
+            [randomUUID(), order.id, body.content, submittedAt, kind, feeStars],
           );
           const revision = inserted.rows[0];
           return {
@@ -5084,6 +5118,8 @@ export function createPrivateDrfHandler({
               content: revision.content,
               content_version: Number(revision.content_version),
               submitted_at: new Date(revision.submitted_at).toISOString(),
+              kind: revision.kind,
+              fee_stars: Number(revision.fee_stars),
             },
           };
         });
@@ -5160,8 +5196,10 @@ export function createPrivateDrfHandler({
             content: string;
             content_version: number | string;
             submitted_at: Date | string;
+            kind: string;
+            fee_stars: number | string;
           }>(
-            "select id, order_id, status, content, content_version, submitted_at from revision_requests where order_id = $1 order by submitted_at, id",
+            "select id, order_id, status, content, content_version, submitted_at, kind, fee_stars from revision_requests where order_id = $1 order by submitted_at, id",
             [orderId],
           );
           return rows.rows.map((row) => ({
@@ -5171,6 +5209,8 @@ export function createPrivateDrfHandler({
             content: row.content,
             content_version: Number(row.content_version),
             submitted_at: new Date(row.submitted_at).toISOString(),
+            kind: row.kind,
+            fee_stars: Number(row.fee_stars),
           }));
         };
         const toOrderView = async (row: {
