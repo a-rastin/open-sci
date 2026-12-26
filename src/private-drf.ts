@@ -4873,11 +4873,19 @@ export function createPrivateDrfHandler({
               attempt.funding === "xtr" &&
               Number(attempt.payer_telegram_id) === actorId &&
               Number(attempt.amount) === totalAmount;
-            const compensationOrderId =
-              attempt && attempt.subject.startsWith("final_payment:")
-                ? attempt.subject.slice("final_payment:".length)
-                : null;
             const recordCompensation = async () => {
+              let compensationOrderId: string | null = null;
+              if (attempt?.subject.startsWith("final_payment:")) {
+                compensationOrderId = attempt.subject.slice(
+                  "final_payment:".length,
+                );
+              } else if (attempt?.subject.startsWith("paid_revision:")) {
+                const revisionRows = await tx.query<{ order_id: string }>(
+                  "select order_id from revision_requests where id = $1",
+                  [attempt.subject.slice("paid_revision:".length)],
+                );
+                compensationOrderId = revisionRows.rows[0]?.order_id ?? null;
+              }
               const requestId = randomUUID();
               await tx.query(
                 "insert into refund_requests (id, order_id, status) values ($1, $2, 'requested')",
