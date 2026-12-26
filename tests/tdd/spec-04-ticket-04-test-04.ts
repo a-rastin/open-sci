@@ -790,7 +790,7 @@ test("settling the locked Final Payment for ready Orders across XTR, Wallet-only
     // and the Telegram successful_payment commits settlement with pending
     // delivery atomically. Replaying the same or a delayed charge adds no
     // second pending delivery.
-    currentTime = NOW_MS + 30 * MINUTE_MS;
+    currentTime = NOW_MS + 20 * MINUTE_MS;
     const xtrCommit = await postCommitCheckout({
       orderId: xtrOrderId,
       funding: "xtr",
@@ -849,7 +849,7 @@ test("settling the locked Final Payment for ready Orders across XTR, Wallet-only
     // 2. Mixed settlement: the held 150 Stars and 251-Star XTR remainder
     // settle only on successful_payment, consuming the hold as a spend and
     // committing one pending delivery without changing the frozen version.
-    currentTime = NOW_MS + 31 * MINUTE_MS;
+    currentTime = NOW_MS + 21 * MINUTE_MS;
     const mixedCommit = await postCommitCheckout({
       orderId: mixedOrderId,
       funding: "wallet",
@@ -898,7 +898,7 @@ test("settling the locked Final Payment for ready Orders across XTR, Wallet-only
     // settles the locked Final Payment without an XTR invoice, consumes only
     // the exact amount due, and commits one pending delivery. Replaying the
     // same checkout applies once and keeps one pending delivery.
-    currentTime = NOW_MS + 32 * MINUTE_MS;
+    currentTime = NOW_MS + 22 * MINUTE_MS;
     await database.query(
       "insert into wallet_grants (id, customer_id, source, amount, created_at) values ($1, $2, 'top_up', 500, $3)",
       [

@@ -766,6 +766,46 @@ const allocateWalletCredit = async (
   return remaining === 0 ? allocations : null;
 };
 
+const settleFinalPayment = async (
+  tx: Tx,
+  input: {
+    orderId: string;
+    customerId: string;
+    allocations: WalletAllocation[];
+    now: Date;
+  },
+): Promise<boolean> => {
+  const transitioned = await tx.query<{ id: string }>(
+    "update orders set status = 'awaiting_delivery', version = version + 1 where id = $1 and customer_id = $2 and status = 'awaiting_final_payment' returning id",
+    [input.orderId, input.customerId],
+  );
+  if (transitioned.rows.length === 0) {
+    return false;
+  }
+  for (const allocation of input.allocations) {
+    await tx.query(
+      "insert into wallet_spends (id, customer_id, order_id, grant_id, amount, created_at) values ($1, $2, $3, $4, $5, $6)",
+      [
+        randomUUID(),
+        input.customerId,
+        input.orderId,
+        allocation.grant_id,
+        allocation.amount,
+        input.now,
+      ],
+    );
+  }
+  await tx.query(
+    "update installment_payments set status = 'settled' where order_id = $1 and kind = 'final_payment' and status = 'outstanding'",
+    [input.orderId],
+  );
+  await tx.query(
+    "insert into work_items (id, kind, customer_id, order_id) values ($1, 'delivery', $2, $3)",
+    [randomUUID(), input.customerId, input.orderId],
+  );
+  return true;
+};
+
 const resolveReferrerCustomerId = async (
   tx: Tx,
   actorTelegramId: number,
@@ -3392,8 +3432,36 @@ export function createPrivateDrfHandler({
             }
             if (body.action === "commit-checkout") {
               if (split.xtr_amount === 0) {
-                await releaseCommitKey();
-                return { status: 409, outcome: "conflict" };
+                const allocations = await allocateWalletCredit(
+                  tx,
+                  customerId,
+                  split.wallet_amount,
+                );
+                if (
+                  !allocations ||
+                  !(await settleFinalPayment(tx, {
+                    orderId,
+                    customerId,
+                    allocations,
+                    now: now(),
+                  }))
+                ) {
+                  await releaseCommitKey();
+                  return { status: 409, outcome: "conflict" };
+                }
+                if (commitIdempotencyKey) {
+                  await tx.query(
+                    "update idempotency_keys set status = $2, outcome = $3, customer_id = $4, draft_id = $5 where idempotency_key = $1",
+                    [
+                      commitIdempotencyKey,
+                      200,
+                      "checkout_committed",
+                      customerId,
+                      order.draft_id,
+                    ],
+                  );
+                }
+                return { status: 200, outcome: "checkout_committed" };
               }
               const allocations =
                 split.wallet_amount > 0
@@ -4188,26 +4256,44 @@ export function createPrivateDrfHandler({
             }
             if (attempt.subject.startsWith("final_payment:")) {
               const orderId = attempt.subject.slice("final_payment:".length);
-              const order = await tx.query(
-                "select 1 from orders where id = $1 and customer_id = $2",
-                [orderId, attempt.customer_id],
+              const holds = await tx.query<{
+                grant_id: string;
+                amount: number | string;
+              }>(
+                "select grant_id, amount from wallet_holds where attempt_id = $1 and customer_id = $2 and status = 'active' order by grant_id for update",
+                [attempt.id, attempt.customer_id],
               );
-              if (order.rows.length === 0) {
+              const settled = await settleFinalPayment(tx, {
+                orderId,
+                customerId: attempt.customer_id,
+                allocations: holds.rows.map((hold) => ({
+                  grant_id: hold.grant_id,
+                  amount: Number(hold.amount),
+                })),
+                now: now(),
+              });
+              if (!settled) {
                 return markInapplicable();
               }
-              await tx.query(
-                "update installment_payments set status = 'settled' where order_id = $1 and kind = 'final_payment' and status = 'outstanding'",
-                [orderId],
-              );
+              if (holds.rows.length > 0) {
+                await tx.query(
+                  "delete from wallet_holds where attempt_id = $1 and status = 'active'",
+                  [attempt.id],
+                );
+              }
               await tx.query(
                 "update settlement_attempts set status = 'settled' where id = $1",
                 [attempt.id],
               );
               await tx.query(
-                "update payment_events set outcome = 'settled' where telegram_charge_id = $1",
-                [chargeId],
+                "update payment_events set outcome = 'settled', order_id = $2 where telegram_charge_id = $1",
+                [chargeId, orderId],
               );
-              return { status: 200, outcome: "settled" };
+              return {
+                status: 200,
+                outcome: "settled",
+                order: await loadOrder(tx, orderId),
+              };
             }
             if (attempt.subject.startsWith("paid_revision:")) {
               await tx.query(
