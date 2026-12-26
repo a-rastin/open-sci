@@ -1032,21 +1032,19 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
       const deliverableRows = await database.query<{
         version: number | string;
         package_name: string;
-        archive_file_id: string;
       }>(
-        "select version, package_name, archive_file_id from deliverables where order_id = $1 order by version, id",
+        "select version, package_name from deliverables where order_id = $1 order by version, id",
         [orderId],
       );
       const attemptRows = await database.query<{
         id: string;
         work_id: string;
         destination_chat_id: number | string;
-        archive_file_id: string;
         status: string;
         telegram_message_id: number | string | null;
         created_at: Date | string;
       }>(
-        "select da.id, da.work_id, da.destination_chat_id, da.archive_file_id, da.status, da.telegram_message_id, da.created_at from delivery_attempts da join work_items wi on wi.id = da.work_id where wi.order_id = $1 order by da.created_at, da.id",
+        "select da.id, da.work_id, da.destination_chat_id, da.status, da.telegram_message_id, da.created_at from delivery_attempts da join work_items wi on wi.id = da.work_id where wi.order_id = $1 order by da.created_at, da.id",
         [orderId],
       );
       const referralRewardRows = await database.query<{
@@ -1164,7 +1162,6 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
           deliverables: deliverableRows.rows.map((deliverable) => ({
             version: Number(deliverable.version),
             package_name: deliverable.package_name,
-            archive_file_id: deliverable.archive_file_id,
           })),
           referral_reward: referralRewardRows.rows[0]
             ? {
@@ -1180,7 +1177,6 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
             id: attempt.id,
             work_id: attempt.work_id,
             destination_chat_id: Number(attempt.destination_chat_id),
-            archive_file_id: attempt.archive_file_id,
             status: attempt.status,
             telegram_message_id:
               attempt.telegram_message_id == null
