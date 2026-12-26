@@ -44,6 +44,7 @@ type VerifyContactBody = {
   intake?: unknown;
   customer_id?: unknown;
   order_id?: unknown;
+  referrer_telegram_id?: unknown;
   kind?: unknown;
   charge_id?: unknown;
   archive_ref?: unknown;
@@ -800,6 +801,12 @@ const SCHEMA = `
     active boolean not null default true,
     created_at timestamptz not null default now()
   );
+  create table if not exists referrals (
+    referred_telegram_id bigint primary key,
+    referrer_customer_id text not null references customers(id),
+    referred_customer_id text references customers(id),
+    created_at timestamptz not null default now()
+  );
   create table if not exists idempotency_keys (
     idempotency_key text primary key,
     request_hash text,
@@ -1107,6 +1114,10 @@ export function createPrivateDrfHandler({
     if (insertedAssociation.rows.length === 0) {
       return conflictResult;
     }
+    await tx.query(
+      "update referrals set referred_customer_id = $2 where referred_telegram_id = $1 and referred_customer_id is null and referrer_customer_id <> $2",
+      [actorId, customerId],
+    );
     return { status: 200, outcome: "customer_active", customerId };
   };
 
@@ -1526,6 +1537,48 @@ export function createPrivateDrfHandler({
       if (body.chat?.id !== actorId) {
         return Response.json({ outcome: "forbidden" }, { status: 403 });
       }
+      if (body.action === "capture-referral") {
+        const referrerId = body.referrer_telegram_id;
+        if (
+          typeof referrerId !== "number" ||
+          !Number.isSafeInteger(referrerId) ||
+          referrerId <= 0
+        ) {
+          return Response.json({ outcome: "invalid_request" }, { status: 422 });
+        }
+        if (referrerId === actorId) {
+          return Response.json({ outcome: "referral_ignored" }, { status: 200 });
+        }
+        try {
+          await ensureSchema();
+          const referrer = await database.query<{ customer_id: string }>(
+            "select customer_id from customer_associations where telegram_id = $1 and active = true",
+            [referrerId],
+          );
+          if (referrer.rows.length === 0) {
+            return Response.json({ outcome: "referral_ignored" }, { status: 200 });
+          }
+          const referrerCustomerId = referrer.rows[0].customer_id;
+          const actor = await database.query<{ customer_id: string }>(
+            "select customer_id from customer_associations where telegram_id = $1 and active = true",
+            [actorId],
+          );
+          const actorCustomerId = actor.rows[0]?.customer_id ?? null;
+          if (actorCustomerId === referrerCustomerId) {
+            return Response.json({ outcome: "referral_ignored" }, { status: 200 });
+          }
+          await database.query(
+            "insert into referrals (referred_telegram_id, referrer_customer_id, referred_customer_id) values ($1, $2, $3) on conflict (referred_telegram_id) do update set referrer_customer_id = excluded.referrer_customer_id, referred_customer_id = excluded.referred_customer_id",
+            [actorId, referrerCustomerId, actorCustomerId],
+          );
+          return Response.json({ outcome: "referral_recorded" }, { status: 200 });
+        } catch {
+          return Response.json(
+            { outcome: "dependency_unavailable" },
+            { status: 503 },
+          );
+        }
+      }
       if (body.action !== "read-referral-stats") {
         return Response.json({ outcome: "invalid_request" }, { status: 422 });
       }
@@ -1538,11 +1591,16 @@ export function createPrivateDrfHandler({
         if (association.rows.length === 0) {
           return Response.json({ outcome: "forbidden" }, { status: 403 });
         }
+        const customerId = association.rows[0].customer_id;
+        const invited = await database.query<{ invited: number | string }>(
+          "select count(*)::int as invited from referrals where referrer_customer_id = $1 and referred_customer_id is not null",
+          [customerId],
+        );
         return Response.json(
           {
             outcome: "referral_stats_read",
             stats: {
-              invited_customers: 0,
+              invited_customers: Number(invited.rows[0]?.invited ?? 0),
               qualifying_purchases: 0,
               earned_stars: 0,
             },

@@ -931,6 +931,38 @@ export function createTelegramWebhookHandler({
       if (command !== "/support" && command !== "/paysupport") {
         const isMember = await isMemberOfPublicChannel(message.from.id);
         if (isMember) {
+          const startPayload = message.text.split(/\s+/)[1];
+          const referrerMatch =
+            command === "/start" && startPayload
+              ? /^ref_(\d+)$/.exec(startPayload)
+              : null;
+          const referrerId = referrerMatch
+            ? Number(referrerMatch[1])
+            : Number.NaN;
+          if (
+            referrerMatch &&
+            Number.isSafeInteger(referrerId) &&
+            privateDrfBaseUrl &&
+            workloadCredential
+          ) {
+            try {
+              await fetch(`${privateDrfBaseUrl}/private/v1/referrals`, {
+                method: "POST",
+                headers: {
+                  "Content-Type": "application/json",
+                  Authorization: `Bearer ${workloadCredential}`,
+                },
+                body: JSON.stringify({
+                  action: "capture-referral",
+                  actor: { telegram_id: message.from.id },
+                  chat: { id: message.chat.id, type: "private" },
+                  referrer_telegram_id: referrerId,
+                }),
+              });
+            } catch {
+              // Keep the menu response if attribution cannot be recorded.
+            }
+          }
           const destinations: Record<string, string> = {
             "/start": "menu",
             "/purchase": "shop",
