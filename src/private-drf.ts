@@ -2845,7 +2845,7 @@ export function createPrivateDrfHandler({
               const order = event.order_id
                 ? await loadOrder(tx, event.order_id)
                 : undefined;
-              return { status: 200, outcome: event.outcome, order };
+              return { status: 200, outcome: "duplicate", order };
             }
             if (kind !== "successful_payment") {
               await tx.query(
@@ -2954,9 +2954,9 @@ export function createPrivateDrfHandler({
             };
           },
         );
-        if (result.outcome === "settled") {
+        if (result.outcome === "settled" || result.outcome === "duplicate") {
           return Response.json(
-            { outcome: "settled", order: result.order },
+            { outcome: result.outcome, order: result.order },
             { status: 200 },
           );
         }
