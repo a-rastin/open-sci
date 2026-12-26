@@ -922,6 +922,7 @@ const SCHEMA = `
   );
   alter table orders add column if not exists referrer_customer_id text references customers(id);
   alter table orders add column if not exists intake jsonb not null default '{}'::jsonb;
+  alter table orders add column if not exists version integer not null default 1;
   create table if not exists order_files (
     id text primary key,
     order_id text not null references orders(id),
@@ -1190,6 +1191,7 @@ export function createPrivateDrfHandler({
         url.pathname !== "/private/v1/payments/events" &&
         url.pathname !== "/private/v1/orders/status" &&
         url.pathname !== "/private/v1/orders/history" &&
+        url.pathname !== "/private/v1/orders/title" &&
         url.pathname !== "/private/v1/wallet" &&
         url.pathname !== "/private/v1/referrals" &&
         url.pathname !== "/private/v1/work/sweep" &&
@@ -4098,6 +4100,85 @@ export function createPrivateDrfHandler({
       }
     }
 
+    if (url.pathname === "/private/v1/orders/title") {
+      let body: VerifyContactBody;
+      try {
+        body = (await request.json()) as VerifyContactBody;
+      } catch {
+        return Response.json({ outcome: "invalid_request" }, { status: 422 });
+      }
+      const actorId = body.actor?.telegram_id;
+      if (
+        body.action !== "edit-order-title" ||
+        typeof actorId !== "number" ||
+        !Number.isSafeInteger(actorId) ||
+        body.chat?.type !== "private" ||
+        typeof body.order_id !== "string" ||
+        body.order_id.length === 0 ||
+        typeof body.version !== "number" ||
+        !Number.isSafeInteger(body.version) ||
+        body.version < 1
+      ) {
+        return Response.json({ outcome: "invalid_request" }, { status: 422 });
+      }
+      if (body.chat?.id !== actorId) {
+        return Response.json({ outcome: "forbidden" }, { status: 403 });
+      }
+      const title = body.title;
+      if (typeof title !== "string" || title.trim().length === 0) {
+        return Response.json({ outcome: "invalid_request" }, { status: 422 });
+      }
+      try {
+        await ensureSchema();
+        const association = await database.query<{ customer_id: string }>(
+          "select customer_id from customer_associations where telegram_id = $1 and active = true",
+          [actorId],
+        );
+        if (association.rows.length === 0) {
+          return Response.json({ outcome: "forbidden" }, { status: 403 });
+        }
+        const customerId = association.rows[0].customer_id;
+        const result = await database.transaction(async (tx) => {
+          const rows = await tx.query<{
+            id: string;
+            service: string;
+            status: string;
+            version: number | string;
+          }>(
+            "select id, service, status, version from orders where id = $1 and customer_id = $2 for update",
+            [body.order_id, customerId],
+          );
+          const order = rows.rows[0];
+          if (!order) {
+            return { status: 404, outcome: "not_found" };
+          }
+          if (order.service !== "thesis-proposal-writing") {
+            return { status: 422, outcome: "invalid_request" };
+          }
+          if (order.status !== "awaiting_manager_acceptance") {
+            return { status: 409, outcome: "order_not_editable" };
+          }
+          if (Number(order.version) !== body.version) {
+            return { status: 409, outcome: "stale_version" };
+          }
+          await tx.query(
+            "update orders set intake = jsonb_set(case when jsonb_typeof(intake) = 'object' then intake else '{}'::jsonb end, '{title}', to_jsonb($1::text), true), version = version + 1 where id = $2",
+            [title.trim(), order.id],
+          );
+          return { status: 200, outcome: "order_title_updated" };
+        });
+        return Response.json(
+          { outcome: result.outcome },
+          { status: result.status },
+        );
+      } catch {
+        return Response.json(
+          { outcome: "dependency_unavailable" },
+          { status: 503 },
+        );
+      }
+    }
+
     if (url.pathname === "/private/v1/orders/history") {
       let body: VerifyContactBody;
       try {
@@ -4151,12 +4232,16 @@ export function createPrivateDrfHandler({
           service: string;
           status: string;
           quote: unknown;
+          version: number | string;
+          intake: unknown;
           created_at: Date | string;
         }) => ({
           id: row.id,
           service: row.service,
           status: row.status,
+          version: Number(row.version),
           quote: parseJsonValue(row.quote) ?? {},
+          intake: parseJsonValue(row.intake) ?? {},
           installments: await loadInstallments(row.id),
           created_at: new Date(row.created_at).toISOString(),
         });
@@ -4172,9 +4257,11 @@ export function createPrivateDrfHandler({
             service: string;
             status: string;
             quote: unknown;
+            version: number | string;
+            intake: unknown;
             created_at: Date | string;
           }>(
-            `select id, service, status, quote, created_at from orders where id = $2 and ${confirmedOrderFilter}`,
+            `select id, service, status, quote, version, intake, created_at from orders where id = $2 and ${confirmedOrderFilter}`,
             [customerId, body.order_id],
           );
           if (orderRows.rows.length === 0) {
@@ -4205,9 +4292,11 @@ export function createPrivateDrfHandler({
           service: string;
           status: string;
           quote: unknown;
+          version: number | string;
+          intake: unknown;
           created_at: Date | string;
         }>(
-          `select id, service, status, quote, created_at from orders where ${confirmedOrderFilter} order by created_at desc, id desc limit $2 offset $3`,
+          `select id, service, status, quote, version, intake, created_at from orders where ${confirmedOrderFilter} order by created_at desc, id desc limit $2 offset $3`,
           [customerId, pageSize, (page - 1) * pageSize],
         );
         const orders = [];
