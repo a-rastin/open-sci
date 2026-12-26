@@ -3525,34 +3525,7 @@ export function createPrivateDrfHandler({
               attempt.funding === "xtr" &&
               Number(attempt.payer_telegram_id) === actorId &&
               Number(attempt.amount) === totalAmount;
-            let staleDeposit = false;
-            if (
-              attempt &&
-              matchesCharge &&
-              attempt.status === "active" &&
-              attempt.subject === `deposit:${attempt.draft_id}`
-            ) {
-              const draftCutoff = await tx.query<{ expires_at: Date | string }>(
-                "select expires_at from order_drafts where id = $1",
-                [attempt.draft_id],
-              );
-              staleDeposit =
-                draftCutoff.rows.length === 0 ||
-                now().getTime() >=
-                  new Date(draftCutoff.rows[0]!.expires_at).getTime();
-            }
-            if (attempt && !matchesCharge) {
-              await tx.query(
-                "update payment_events set outcome = 'review_recorded' where telegram_charge_id = $1",
-                [chargeId],
-              );
-              return { status: 200, outcome: "review_recorded" };
-            }
-            if (
-              attempt &&
-              matchesCharge &&
-              (attempt.status === "invalidated" || staleDeposit)
-            ) {
+            const recordCompensation = async () => {
               const requestId = randomUUID();
               await tx.query(
                 "insert into refund_requests (id, order_id, status) values ($1, null, 'requested')",
@@ -3567,6 +3540,20 @@ export function createPrivateDrfHandler({
                 [chargeId],
               );
               return { status: 200, outcome: "compensation_recorded" };
+            };
+            if (attempt && !matchesCharge) {
+              await tx.query(
+                "update payment_events set outcome = 'review_recorded' where telegram_charge_id = $1",
+                [chargeId],
+              );
+              return { status: 200, outcome: "review_recorded" };
+            }
+            if (
+              attempt &&
+              matchesCharge &&
+              attempt.status === "invalidated"
+            ) {
+              return recordCompensation();
             }
             if (
               !attempt ||
@@ -3660,12 +3647,11 @@ export function createPrivateDrfHandler({
               [attempt.draft_id],
             );
             const draft = drafts.rows[0];
-            if (
-              !draft ||
-              draft.customer_id !== attempt.customer_id ||
-              now().getTime() >= new Date(draft.expires_at).getTime()
-            ) {
+            if (!draft || draft.customer_id !== attempt.customer_id) {
               return markInapplicable();
+            }
+            if (now().getTime() >= new Date(draft.expires_at).getTime()) {
+              return recordCompensation();
             }
             const holds = await tx.query<{
               grant_id: string;
