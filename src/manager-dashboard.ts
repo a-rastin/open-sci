@@ -560,6 +560,10 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
       session.lastActivityAt = currentTime;
     }
 
+    if (!manager.permissions?.includes("prices")) {
+      return new Response(null, { status: 403 });
+    }
+
     if (database) {
       if (request.method === "GET") {
         return Response.json(await readCatalog(database));
