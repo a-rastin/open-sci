@@ -2451,6 +2451,14 @@ export function createPrivateDrfHandler({
           );
           for (const row of replaced.rows) {
             await recordDraftCleanup(tx, row.id, customerId);
+            await tx.query(
+              "update wallet_holds set status = 'released' where customer_id = $1 and status = 'active' and attempt_id in (select id from settlement_attempts where draft_id = $2)",
+              [customerId, row.id],
+            );
+            await tx.query(
+              "update settlement_attempts set status = 'invalidated' where draft_id = $1 and status = 'active'",
+              [row.id],
+            );
             await tx.query("delete from staged_files where draft_id = $1", [row.id]);
           }
           await tx.query("delete from order_drafts where customer_id = $1", [customerId]);
@@ -2902,6 +2910,16 @@ export function createPrivateDrfHandler({
           if (Number(row.version) !== version) {
             await releaseCommitKey();
             return { status: 409, outcome: "stale_version" };
+          }
+          if (body.action === "commit-checkout") {
+            const activeApprovedDeposit = await tx.query(
+              "select 1 from settlement_attempts a join pre_checkout_decisions d on d.attempt_id = a.payload_token and d.approved = true where a.draft_id = $1 and a.customer_id = $2 and a.subject = $3 and a.status = 'active' limit 1",
+              [draftId, customerId, `deposit:${draftId}`],
+            );
+            if (activeApprovedDeposit.rows.length > 0) {
+              await releaseCommitKey();
+              return { status: 409, outcome: "conflict" };
+            }
           }
           const quote = parseJsonValue(row.quote) as {
             deposit_amount?: unknown;
