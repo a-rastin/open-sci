@@ -1238,7 +1238,66 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
           user?: { id?: unknown };
           invoice_payload?: unknown;
         };
+        receiver?: {
+          type?: unknown;
+          user?: { id?: unknown };
+        };
       };
+      const refundPayerId = entry.receiver?.user?.id;
+      if (
+        entry.source === undefined &&
+        entry.receiver?.type === "user" &&
+        typeof entry.id === "string" &&
+        entry.id.length > 0 &&
+        typeof entry.amount === "number" &&
+        Number.isSafeInteger(entry.amount) &&
+        entry.amount > 0 &&
+        typeof refundPayerId === "number" &&
+        Number.isSafeInteger(refundPayerId)
+      ) {
+        try {
+          await ensureRefundSchema();
+          await database!.transaction(async (tx) => {
+            const matches = await tx.query<{
+              id: string;
+              refund_request_id: string;
+            }>(
+              `select ra.id, ra.refund_request_id
+               from refund_attempts ra
+               join refund_requests rr on rr.id = ra.refund_request_id
+               where ra.telegram_charge_id = $1
+                 and ra.payer_telegram_id = $2
+                 and ra.amount = $3
+                 and ra.status = 'in_review'
+                 and rr.status = 'in_review'`,
+              [entry.id, refundPayerId, entry.amount],
+            );
+            if (matches.rows.length !== 1) {
+              return;
+            }
+            const match = matches.rows[0]!;
+            const evidence = {
+              source: "star_transactions",
+              amount: entry.amount,
+              matched: true,
+            };
+            await tx.query(
+              "update refund_attempts set status = 'confirmed', evidence = $2::jsonb where id = $1",
+              [match.id, JSON.stringify(evidence)],
+            );
+            await tx.query(
+              "update refund_requests set status = 'confirmed' where id = $1",
+              [match.refund_request_id],
+            );
+          });
+        } catch {
+          return Response.json(
+            { outcome: "reconciliation_unavailable" },
+            { status: 503 },
+          );
+        }
+        continue;
+      }
       const payerId = entry.source?.user?.id;
       const payloadToken = entry.source?.invoice_payload;
       if (
