@@ -67,11 +67,11 @@ name: index
 
 ## O
 
-- [Order intake](order-intake.md) — one live draft, expiry and discard cleanup, stale callback and invalid-input/upload prompt recovery, editing comments accepting text/file/both, and text-only extra-details attachment rejection
+- [Order intake](order-intake.md) — one live draft, expiry and discard cleanup with Deposit attempt invalidation, stale callback and invalid-input/upload prompt recovery, editing comments accepting text/file/both, and text-only extra-details attachment rejection
 
 ## P
 
-- [Paid outcomes](paid-outcomes.md) — fail-closed pre-checkout eligibility and replay, membership-independent payment event ingestion, charge-ID deduplication, atomic Deposit settlement, and shared non-Deposit timing and subject dispatch
+- [Paid outcomes](paid-outcomes.md) — fail-closed pre-checkout eligibility and replay, membership-independent payment event ingestion, charge-ID deduplication, atomic Deposit settlement with approved replacement guard and post-lock stale compensation, and shared non-Deposit timing and subject dispatch
 - [Pricing](pricing.md) — seeded catalog terms, flat-price sentinel, independent Degree prices, and offer/Quote locking
 - [Private ingress](private-ingress.md) — workload-credential isolation, per-actor limits, and fail-closed outcomes
 - [Private staging](private-staging.md) — content-validated source download, bounded DOCX checks, post-download recheck, staged-bytes cleanup on discard, expiry and expired-draft replacement, SAV metadata record validation, and open VPS-staging storage question
@@ -80,7 +80,7 @@ name: index
 
 ## R
 
-- [Refunds](refunds.md) — full-charge original-payer XTR refunds, persisted attempts with ambiguous review, and separate redacted refund status
+- [Refunds](refunds.md) — full-charge original-payer XTR refunds, persisted attempts with ambiguous review, separate redacted refund status, and compensation refund requests with mismatch review
 
 ## S
 
@@ -88,7 +88,7 @@ name: index
 
 ## T
 
-- [Transfer access](transfer-access.md) — opaque pending transfers, atomic approval revalidation, and attempt evidence across transfer
+- [Transfer access](transfer-access.md) — opaque pending transfers, atomic approval revalidation, attempt evidence across transfer, and settlement-attempt invalidation with hold release
 
 ## U
 

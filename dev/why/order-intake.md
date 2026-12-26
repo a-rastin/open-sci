@@ -108,3 +108,20 @@ Both editing services use `source_document`, `comments`, `extra_details`, and `p
 **Reason:** ticket-06 requires comments as non-empty text, a PDF/DOCX attachment, or both, and neither a missing comment nor an invalid attachment may satisfy the step. Keeping caption text beside the staged file preserves instructions the Customer attached to their document, while omitting a blank `text` keeps file-only and caption-bearing answers distinguishable. The allowed formats and retention are confirmed by the specification and ticket; the `comments` exemption from the file-only text rejection, caption forwarding, and optional `text` field are inferred from the implementation and tests.
 
 **Rejected alternative (inferred):** accept comments only as a single modality (text or file, not both), or store only the staged file and discard a caption. Rejected because the ticket explicitly permits both together and discarding caption text would lose part of the Customer's comments.
+
+## Draft discard, expiry, and replacement invalidate open Deposit attempts and release their Wallet holds
+
+**Id:** bd6e134a-88d5-4330-8358-14b9f127b4b6
+**Type:** decision
+**Status:** active
+**Evidence:** inferred
+**Source:** dev/specs/spec-03.md; dev/tickets/spec-03/ticket-05.md; dev/system-design.md; src/private-drf.ts; tests/tdd/spec-03-ticket-05-test-01.ts; tests/tdd/spec-03-ticket-05-test-02.ts; commits 8f90950, 718bf2b
+**Revisit when:** draft cleanup gains other attempt-backed payment resources, or stale-attempt evidence is moved out of `settlement_attempts`
+
+`discard-intake`, the expiry sweep, and `start-intake` replacing an expired draft release active `wallet_holds` tied to the draft and mark its active `settlement_attempts` `invalidated` in the same transaction that removes the draft. Attempt rows and payment evidence remain as detached records; no intake, Quote, or Order is restored. Releasing holds restores the Customer's spendable Wallet Credit, while an invalidated attempt cannot settle a later Telegram success.
+
+**Reason:** ticket-05 requires leaving intake or reaching the Order Draft cutoff to be safe even when Telegram reports a successful Deposit after pre-checkout approval. Active holds reduce spendable balance, so keeping them after the draft ends would lock Wallet Credit while still exposing a stale attempt to settlement; invalidating the attempt prevents that confirmation, and retaining its row with payer and amount lets a late charge be matched for compensation instead of reviving discarded intake or creating an Order. The release and invalidation requirement is confirmed by the specification, ticket, and design; the release-before-invalidate shape and retained detached evidence are inferred from the implementation and tests.
+
+**Rejected alternatives (inferred):** delete attempt rows with the draft, or leave attempts active until a late success is rechecked against the missing draft. Deleting removes the correlation needed to compensate a verified charge, while leaving the attempt active keeps its holds locked and races with settlement instead of closing eligibility at the draft transition.
+
+**Related:** [Expiry and discard delete intake synchronously and defer only detached cleanup work](#expiry-and-discard-delete-intake-synchronously-and-defer-only-detached-cleanup-work)

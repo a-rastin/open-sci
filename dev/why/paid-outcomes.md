@@ -105,6 +105,8 @@ An applicable successful charge rechecks attempt, payer, amount, subject, and li
 
 **Rejected alternative (inferred):** decide expiry or draft liveness from webhook arrival time, resurrect a discarded draft to accept the payment, or discard charges that do not match a live attempt. Those alternatives would let stale or duplicate obligations confirm, or would leave a real Telegram charge with no record for compensation.
 
+**Narrowed by:** [Stale Deposit settlement uses post-lock time and records compensation instead of settling](#stale-deposit-settlement-uses-post-lock-time-and-records-compensation-instead-of-settling) — a matched stale Deposit charge now records `compensation_recorded` and a mismatched charge records `review_recorded` rather than `not_applicable`.
+
 ## Non-Deposit charge subjects share a 15-minute approval window and conditional settlement grace
 
 **Id:** 0776eba0-63cc-4d14-a1d2-f6b586bdcc87
@@ -134,3 +136,33 @@ The shared settlement path recognizes non-Deposit subjects after checking attemp
 **Reason:** ticket-03 requires one settlement interface across Deposit, Top-Up, Final Payment, and Paid Revision and asks this ticket to verify non-Deposit timing with controlled eligibility while explicitly leaving production lifecycle guards to later specifications. Dispatching by subject keeps the existing single-charge settlement path rather than duplicating webhook ingestion, while marking unmatched targets `not_applicable` preserves the charge for compensation instead of crediting or ordering wrongly.
 
 **Rejected alternatives (inferred):** implement Final Payment and Paid Revision lifecycle rules early inside this ticket, or add separate settlement endpoints per subject. Early guards would preempt Specifications 04 and 05, and separate endpoints would fragment charge deduplication, idempotency, and reconciliation evidence that the common settlement interface provides.
+
+## Approved Deposit cannot be replaced during its settlement window
+
+**Id:** 10433b74-9d9a-42cc-92e3-ace6498f9fa5
+**Type:** decision
+**Status:** active
+**Evidence:** inferred
+**Source:** dev/specs/spec-03.md; dev/tickets/spec-03/ticket-05.md; dev/system-design.md; src/private-drf.ts; tests/tdd/spec-03-ticket-05-test-02.ts; commits 19dc6f1, 718bf2b
+**Revisit when:** checkout confirmation changes subjects, or Deposit attempts gain a timing window independent of draft expiry
+
+`commit-checkout` returns 409 `conflict` and releases its commit idempotency key when the draft already has an active `settlement_attempts` row for `deposit:<draftId>` joined to an approved `pre_checkout_decisions` row. A Deposit attempt without an approved decision, or one already invalidated, does not trigger this guard; an expired draft still returns `draft_expired` before the guard runs. This blocks issuing or replacing a Deposit invoice while the approved attempt may still settle, and the draft cutoff never extends past its deadline.
+
+**Reason:** ticket-05 and the design require that an approved Deposit cannot be replaced during its settlement window and never extend beyond draft cutoff, matching the existing non-Deposit replacement guard. Replacing the invoice after pre-checkout approval could produce a second charge for the same Deposit, while checking expiry and version first preserves their distinct outcomes. The requirement is confirmed by the specification, design, and ticket; the join query and guard placement are inferred from the implementation and tests.
+
+**Rejected alternatives (inferred):** allow replacing an approved Deposit and rely on Telegram charge deduplication, block every active Deposit attempt even before approval, or apply the non-Deposit grace window to Deposits. Different invoices produce different charge IDs that can both be paid, blocking unapproved attempts would prevent reissuing an unapproved invoice, and Deposit eligibility is capped by the draft deadline.
+
+## Stale Deposit settlement uses post-lock time and records compensation instead of settling
+
+**Id:** 88fdc682-e12f-4b06-a866-6849e404b140
+**Type:** decision
+**Status:** active
+**Evidence:** inferred
+**Source:** dev/specs/spec-03.md; dev/tickets/spec-03/ticket-05.md; dev/system-design.md; src/private-drf.ts; tests/tdd/spec-03-ticket-05-test-02.ts; tests/tdd/spec-03-ticket-05-test-03.ts; tests/tdd/spec-03-ticket-05-test-06.ts; tests/tdd/spec-03-ticket-05-test-07.ts; commits d9e792a, 1ab687f, 77c278a, db587ae
+**Revisit when:** settlement locking order changes, the transition clock source changes, or compensation moves to a separate reconciliation path
+
+Payment-event ingestion locks the attempt row; a matched charge on an already-invalidated attempt is compensated immediately, while an active Deposit attempt then locks the draft row and only after those locks rechecks the active payer association and compares the handler's `now()` against `draft.expires_at`. A matched XTR charge whose attempt is `invalidated`, whose Deposit payer association is no longer active, or whose draft is at or past expiry records `compensation_recorded` on the payment event and returns 200 without creating an Order or installments, consuming a hold, spending Wallet Credit, deleting intake, or recreating a draft. Reading the transition time after lock acquisition makes a settlement that waited on the draft lock until exact expiry stale even if it acquired its attempt lock earlier.
+
+**Reason:** ticket-05 and the design require settlement to race discard and exact expiry using database transition time after locks rather than webhook arrival, pre-checkout, or transaction-start time, and require a verified stale charge to enter compensation with its original payer rather than settle or vanish. A charge that happened after approval still represents real money, so the attempt cannot confirm an Order or consume held Wallet Credit once its draft ended or association was revoked, and the detached attempt remains sufficient to route compensation. The post-lock timing and compensation requirement are confirmed by the specification, ticket, and design; the exact lock order and outcome mapping are inferred from the implementation and tests.
+
+**Rejected alternatives (inferred):** decide expiry from webhook or pre-checkout time, from the time before waiting on the draft lock, or mark stale Deposit successes `not_applicable` without recording compensation. Early timestamps let a lock-wait race settle after cutoff, and dropping the charge without a compensation record would leave a real Telegram payment with no refund path.
