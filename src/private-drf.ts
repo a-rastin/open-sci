@@ -1203,7 +1203,8 @@ export const grantReferralReward = async (
      where rr.order_id = $1 and ra.status = 'confirmed'
        and ra.telegram_charge_id in (
          select telegram_charge_id from payment_events
-         where order_id = $1 and kind = 'successful_payment' and outcome = 'settled'
+         where order_id = $1 and kind = 'successful_payment'
+           and outcome in ('settled', 'refund_recorded')
        )`,
     [orderId],
   );
