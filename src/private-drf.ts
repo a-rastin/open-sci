@@ -1101,6 +1101,8 @@ const SCHEMA = `
   alter table revision_requests add column if not exists fee_stars integer not null default 0;
   alter table revision_requests add column if not exists reviewed_content_version integer;
   alter table revision_requests add column if not exists payment_status text not null default 'unpaid';
+  alter table revision_requests add column if not exists confirmed_at timestamptz;
+  alter table revision_requests add column if not exists due_at timestamptz;
   create unique index if not exists revision_requests_open_unique on revision_requests(order_id) where status = 'open';
 `;
 
@@ -5452,8 +5454,10 @@ export function createPrivateDrfHandler({
             kind: string;
             fee_stars: number | string;
             payment_status: string;
+            confirmed_at: Date | string | null;
+            due_at: Date | string | null;
           }>(
-            "select id, order_id, status, content, content_version, submitted_at, kind, fee_stars, payment_status from revision_requests where order_id = $1 order by submitted_at, id",
+            "select id, order_id, status, content, content_version, submitted_at, kind, fee_stars, payment_status, confirmed_at, due_at from revision_requests where order_id = $1 order by submitted_at, id",
             [orderId],
           );
           return rows.rows.map((row) => ({
@@ -5466,6 +5470,14 @@ export function createPrivateDrfHandler({
             kind: row.kind,
             fee_stars: Number(row.fee_stars),
             payment_status: row.payment_status,
+            confirmed_at:
+              row.confirmed_at == null
+                ? null
+                : new Date(row.confirmed_at).toISOString(),
+            due_at:
+              row.due_at == null
+                ? null
+                : new Date(row.due_at).toISOString(),
           }));
         };
         const toOrderView = async (row: {

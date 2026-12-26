@@ -250,6 +250,8 @@ const ORDER_ACCESS_SCHEMA = `
   alter table revision_requests add column if not exists fee_stars integer not null default 0;
   alter table revision_requests add column if not exists reviewed_content_version integer;
   alter table revision_requests add column if not exists payment_status text not null default 'unpaid';
+  alter table revision_requests add column if not exists confirmed_at timestamptz;
+  alter table revision_requests add column if not exists due_at timestamptz;
 `;
 
 const DELIVERABLE_PACKAGES: Record<string, { packageName: string; members: string[] }> = {
@@ -1076,8 +1078,10 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
         kind: string;
         fee_stars: number | string;
         payment_status: string;
+        confirmed_at: Date | string | null;
+        due_at: Date | string | null;
       }>(
-        "select id, order_id, status, content, content_version, submitted_at, kind, fee_stars, payment_status from revision_requests where order_id = $1 order by submitted_at, id",
+        "select id, order_id, status, content, content_version, submitted_at, kind, fee_stars, payment_status, confirmed_at, due_at from revision_requests where order_id = $1 order by submitted_at, id",
         [orderId],
       );
       await database.query(
@@ -1143,6 +1147,14 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
             kind: revision.kind,
             fee_stars: Number(revision.fee_stars),
             payment_status: revision.payment_status,
+            confirmed_at:
+              revision.confirmed_at == null
+                ? null
+                : new Date(revision.confirmed_at).toISOString(),
+            due_at:
+              revision.due_at == null
+                ? null
+                : new Date(revision.due_at).toISOString(),
           })),
           cancellation: order.cancellation_decision
             ? {
@@ -3603,9 +3615,10 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
     );
   };
 
-  const handleReviewRevisionRequest = async (
+  const handleRevisionRequestAction = async (
     request: Request,
     revisionRequestId: string,
+    action: "review" | "confirm",
   ): Promise<Response> => {
     const token = readCookie(request, "manager_session");
     const session = token ? sessions.get(token) : undefined;
@@ -3655,46 +3668,83 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
 
     try {
       await ensureOrderAccessSchema();
-      const status = await database.transaction(async (tx) => {
+      const result = await database.transaction(async (tx) => {
         const rows = await tx.query<{
           id: string;
           status: string;
           content_version: number | string;
+          kind: string;
+          reviewed_content_version: number | string | null;
+          payment_status: string;
         }>(
-          "select id, status, content_version from revision_requests where id = $1 for update",
+          "select id, status, content_version, kind, reviewed_content_version, payment_status from revision_requests where id = $1 for update",
           [revisionRequestId],
         );
         const revision = rows.rows[0];
         if (!revision) {
-          return 404;
+          return { status: 404 };
         }
         if (revision.status !== "open") {
-          return 409;
+          return { status: 409 };
         }
         if (Number(revision.content_version) !== contentVersion) {
-          return 409;
+          return { status: 409 };
         }
+        if (action === "review") {
+          await tx.query(
+            "update revision_requests set reviewed_content_version = $2 where id = $1",
+            [revisionRequestId, contentVersion],
+          );
+          await tx.query(
+            "insert into audit_entries (manager, role, target, reason, created_at) values ($1, $2, $3, $4, $5)",
+            [
+              manager.name,
+              "fulfilment",
+              `revision_review:${revisionRequestId}`,
+              "revision_request_reviewed",
+              now(),
+            ],
+          );
+          return { status: 200, outcome: "revision_request_reviewed" };
+        }
+        if (
+          revision.reviewed_content_version == null ||
+          Number(revision.reviewed_content_version) !==
+            Number(revision.content_version)
+        ) {
+          return { status: 409, outcome: "review_required" };
+        }
+        if (revision.kind === "paid" && revision.payment_status !== "settled") {
+          return { status: 409, outcome: "payment_required" };
+        }
+        const confirmedAt = now();
+        const dueAt = new Date(confirmedAt.getTime() + 96 * 60 * 60_000);
         await tx.query(
-          "update revision_requests set reviewed_content_version = $2 where id = $1",
-          [revisionRequestId, contentVersion],
+          "update revision_requests set status = 'confirmed', confirmed_at = $2, due_at = $3 where id = $1",
+          [revisionRequestId, confirmedAt, dueAt],
         );
         await tx.query(
           "insert into audit_entries (manager, role, target, reason, created_at) values ($1, $2, $3, $4, $5)",
           [
             manager.name,
             "fulfilment",
-            `revision_review:${revisionRequestId}`,
-            "revision_request_reviewed",
-            now(),
+            `revision_confirm:${revisionRequestId}`,
+            "revision_request_confirmed",
+            confirmedAt,
           ],
         );
-        return 200;
+        return { status: 200, outcome: "revision_request_confirmed" };
       });
-      if (status !== 200) {
-        return new Response(null, { status });
+      if (result.status !== 200) {
+        return result.outcome
+          ? Response.json(
+              { outcome: result.outcome },
+              { status: result.status },
+            )
+          : new Response(null, { status: result.status });
       }
       return Response.json(
-        { outcome: "revision_request_reviewed" },
+        { outcome: result.outcome },
         { status: 200 },
       );
     } catch {
@@ -3745,12 +3795,13 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
       return database ? handleOrderDetail(request, decodeURIComponent(orderDetail[1])) : new Response(null, { status: 503 });
     }
 
-    const revisionReview = url.pathname.match(/^\/managers\/revision-requests\/([^/]+)\/review$/);
-    if (request.method === "POST" && revisionReview) {
+    const revisionAction = url.pathname.match(/^\/managers\/revision-requests\/([^/]+)\/(review|confirm)$/);
+    if (request.method === "POST" && revisionAction) {
       return database
-        ? handleReviewRevisionRequest(
+        ? handleRevisionRequestAction(
             request,
-            decodeURIComponent(revisionReview[1]),
+            decodeURIComponent(revisionAction[1]),
+            revisionAction[2] as "review" | "confirm",
           )
         : new Response(null, { status: 503 });
     }
