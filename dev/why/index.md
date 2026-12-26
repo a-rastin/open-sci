@@ -43,7 +43,7 @@ name: index
 
 ## G
 
-- [Gift code](gift-code.md) — pre-pricing optional prompt without repricing, and fail-closed injected redemption handoff with durable rejection replay
+- [Gift code](gift-code.md) — pre-pricing optional prompt without repricing, issuance-only redacted audit, and locked idempotent shared redemption into source-aware Wallet grants
 
 ## H
 
