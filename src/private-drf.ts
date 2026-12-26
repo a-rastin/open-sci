@@ -921,6 +921,16 @@ const SCHEMA = `
     created_at timestamptz not null default now()
   );
   alter table orders add column if not exists referrer_customer_id text references customers(id);
+  alter table orders add column if not exists intake jsonb not null default '{}'::jsonb;
+  create table if not exists order_files (
+    id text primary key,
+    order_id text not null references orders(id),
+    draft_id text not null,
+    content_type text not null,
+    byte_length integer not null,
+    telegram_file_id text not null,
+    created_at timestamptz not null default now()
+  );
   create table if not exists installment_payments (
     id text primary key,
     order_id text not null references orders(id),
@@ -1301,9 +1311,10 @@ export function createPrivateDrfHandler({
         const stagedRows = await database.query<{
           id: string;
           content_type: string;
+          byte_length: number;
           bytes: Uint8Array;
         }>(
-          "select id, content_type, bytes from staged_files where draft_id = $1 order by created_at, id",
+          "select id, content_type, byte_length, bytes from staged_files where draft_id = $1 order by created_at, id",
           [work.draft_id],
         );
         const extensionByType: Record<string, string> = {
@@ -1313,6 +1324,12 @@ export function createPrivateDrfHandler({
           [SAV_MIME]: "sav",
           "text/csv": "csv",
         };
+        const registrations: Array<{
+          id: string;
+          content_type: string;
+          byte_length: number;
+          telegram_file_id: string;
+        }> = [];
         for (const staged of stagedRows.rows) {
           const form = new FormData();
           form.append("chat_id", String(archiveChatId));
@@ -1335,9 +1352,12 @@ export function createPrivateDrfHandler({
               { status: 503 },
             );
           }
-          let result: { ok?: boolean } | null = null;
+          let result: {
+            ok?: boolean;
+            result?: { document?: { file_id?: unknown } };
+          } | null = null;
           try {
-            result = (await response.json()) as { ok?: boolean };
+            result = (await response.json()) as typeof result;
           } catch {
             result = null;
           }
@@ -1346,6 +1366,15 @@ export function createPrivateDrfHandler({
               { outcome: "dependency_unavailable" },
               { status: 503 },
             );
+          }
+          const telegramFileId = result.result?.document?.file_id;
+          if (typeof telegramFileId === "string" && telegramFileId.length > 0) {
+            registrations.push({
+              id: staged.id,
+              content_type: staged.content_type,
+              byte_length: Number(staged.byte_length),
+              telegram_file_id: telegramFileId,
+            });
           }
         }
         const completed = await database.transaction(async (tx) => {
@@ -1357,6 +1386,30 @@ export function createPrivateDrfHandler({
             return false;
           }
           if (work.draft_id) {
+            if (registrations.length > 0) {
+              const orderRows = await tx.query<{ id: string }>(
+                "select id from orders where draft_id = $1",
+                [work.draft_id],
+              );
+              const orderId = orderRows.rows[0]?.id;
+              if (!orderId) {
+                throw new Error("order_not_found");
+              }
+              for (const registration of registrations) {
+                await tx.query(
+                  "insert into order_files (id, order_id, draft_id, content_type, byte_length, telegram_file_id, created_at) values ($1, $2, $3, $4, $5, $6, $7) on conflict (id) do nothing",
+                  [
+                    registration.id,
+                    orderId,
+                    work.draft_id,
+                    registration.content_type,
+                    registration.byte_length,
+                    registration.telegram_file_id,
+                    now(),
+                  ],
+                );
+              }
+            }
             await tx.query("delete from staged_files where draft_id = $1", [
               work.draft_id,
             ]);
@@ -3267,7 +3320,7 @@ export function createPrivateDrfHandler({
               );
             }
             await tx.query(
-              "insert into orders (id, customer_id, draft_id, service, status, quote, referrer_customer_id, created_at) values ($1, $2, $3, $4, 'awaiting_manager_acceptance', $5::jsonb, $6, $7)",
+              "insert into orders (id, customer_id, draft_id, service, status, quote, referrer_customer_id, created_at, intake) values ($1, $2, $3, $4, 'awaiting_manager_acceptance', $5::jsonb, $6, $7, $8::jsonb)",
               [
                 orderId,
                 customerId,
@@ -3276,6 +3329,7 @@ export function createPrivateDrfHandler({
                 JSON.stringify(quote),
                 referrerCustomerId,
                 now(),
+                JSON.stringify(parseJsonValue(row.answers) ?? {}),
               ],
             );
             await tx.query(
@@ -3982,7 +4036,7 @@ export function createPrivateDrfHandler({
               );
             }
             await tx.query(
-              "insert into orders (id, customer_id, draft_id, service, status, quote, referrer_customer_id, created_at) values ($1, $2, $3, $4, 'awaiting_manager_acceptance', $5::jsonb, $6, $7)",
+              "insert into orders (id, customer_id, draft_id, service, status, quote, referrer_customer_id, created_at, intake) values ($1, $2, $3, $4, 'awaiting_manager_acceptance', $5::jsonb, $6, $7, $8::jsonb)",
               [
                 orderId,
                 attempt.customer_id,
@@ -3991,6 +4045,7 @@ export function createPrivateDrfHandler({
                 JSON.stringify(quote),
                 referrerCustomerId,
                 now(),
+                JSON.stringify(parseJsonValue(draft.answers) ?? {}),
               ],
             );
             await tx.query(

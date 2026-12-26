@@ -168,6 +168,27 @@ const RECONCILIATION_SCHEMA = `
   );
 `;
 
+const ORDER_ACCESS_SCHEMA = `
+  create table if not exists audit_entries (
+    id serial primary key,
+    manager text not null,
+    role text not null,
+    target text not null,
+    reason text not null,
+    created_at timestamptz not null default now()
+  );
+  alter table orders add column if not exists intake jsonb not null default '{}'::jsonb;
+  create table if not exists order_files (
+    id text primary key,
+    order_id text not null,
+    draft_id text not null,
+    content_type text not null,
+    byte_length integer not null,
+    telegram_file_id text not null,
+    created_at timestamptz not null default now()
+  );
+`;
+
 export const createManagerDashboard = ({ managers, prices = [], files = [], database, now, botToken }: ManagerDashboardOptions) => {
   const sessions = new Map<string, { name: string; signedInAt: number; lastActivityAt: number }>();
   const failedSignIns = new Map<string, number>();
@@ -185,6 +206,9 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
   let reconciliationSchemaReady: Promise<unknown> | undefined;
   const ensureReconciliationSchema = () =>
     (reconciliationSchemaReady ??= database!.exec(RECONCILIATION_SCHEMA));
+  let orderAccessSchemaReady: Promise<unknown> | undefined;
+  const ensureOrderAccessSchema = () =>
+    (orderAccessSchemaReady ??= database!.exec(ORDER_ACCESS_SCHEMA));
 
   const signIn = async (request: Request): Promise<Response> => {
     let name = "";
@@ -661,6 +685,72 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
     );
   };
 
+  const handleOrderDetail = async (request: Request, orderId: string): Promise<Response> => {
+    const token = readCookie(request, "manager_session");
+    const session = token ? sessions.get(token) : undefined;
+    const currentTime = now().getTime();
+    if (
+      session &&
+      (currentTime - session.lastActivityAt >= IDLE_TIMEOUT_MS || currentTime - session.signedInAt >= ABSOLUTE_TIMEOUT_MS)
+    ) {
+      if (token) sessions.delete(token);
+      return new Response(null, { status: 401 });
+    }
+    const manager = session ? managers.find((candidate) => candidate.name === session.name) : undefined;
+    if (!manager) {
+      return new Response(null, { status: 401 });
+    }
+    session.lastActivityAt = currentTime;
+
+    if (!manager.permissions?.includes("fulfilment")) {
+      return new Response(null, { status: 403 });
+    }
+    if (!database) {
+      return new Response(null, { status: 503 });
+    }
+
+    try {
+      await ensureOrderAccessSchema();
+      const orderRows = await database.query<{
+        id: string;
+        service: string;
+        status: string;
+        quote: unknown;
+        intake: unknown;
+      }>("select id, service, status, quote, intake from orders where id = $1", [orderId]);
+      const order = orderRows.rows[0];
+      if (!order) {
+        return new Response(null, { status: 404 });
+      }
+      const fileRows = await database.query<{
+        id: string;
+        content_type: string;
+        byte_length: number;
+      }>("select id, content_type, byte_length from order_files where order_id = $1 order by created_at, id", [orderId]);
+      await database.query(
+        "insert into audit_entries (manager, role, target, reason, created_at) values ($1, $2, $3, $4, $5)",
+        [manager.name, "fulfilment", orderId, "order_detail_read", now()],
+      );
+      return Response.json({
+        outcome: "order_detail_read",
+        order: {
+          id: order.id,
+          service: order.service,
+          status: order.status,
+          quote: order.quote,
+          intake: order.intake,
+          files: fileRows.rows.map((file) => ({
+            id: file.id,
+            content_type: file.content_type,
+            byte_length: Number(file.byte_length),
+          })),
+        },
+      });
+    } catch {
+      return new Response(null, { status: 503 });
+    }
+  };
+
   const handleFile = async (request: Request, owner: "orderId" | "revisionRequestId", ownerId: string, fileId: string): Promise<Response> => {
     const token = readCookie(request, "manager_session");
     const session = token ? sessions.get(token) : undefined;
@@ -683,11 +773,64 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
     }
 
     const file = files.find((candidate) => candidate.id === fileId && candidate[owner] === ownerId);
-    if (!file) {
+    if (file) {
+      return new Response(file.content, { status: 200 });
+    }
+    if (!database || owner !== "orderId") {
       return new Response(null, { status: 404 });
     }
 
-    return new Response(file.content, { status: 200 });
+    try {
+      await ensureOrderAccessSchema();
+      const fileRows = await database.query<{
+        id: string;
+        content_type: string;
+        telegram_file_id: string;
+      }>("select id, content_type, telegram_file_id from order_files where id = $1 and order_id = $2", [fileId, ownerId]);
+      const fileRecord = fileRows.rows[0];
+      if (!fileRecord) {
+        return new Response(null, { status: 404 });
+      }
+      if (!botToken) {
+        return new Response(null, { status: 503 });
+      }
+      const getFileResponse = await fetch(
+        `https://api.telegram.org/bot${botToken}/getFile`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ file_id: fileRecord.telegram_file_id }),
+        },
+      );
+      if (!getFileResponse.ok) {
+        return new Response(null, { status: 503 });
+      }
+      const fileBody = (await getFileResponse.json()) as {
+        ok?: boolean;
+        result?: { file_path?: unknown };
+      };
+      const filePath = fileBody.result?.file_path;
+      if (!fileBody.ok || typeof filePath !== "string" || filePath.length === 0) {
+        return new Response(null, { status: 503 });
+      }
+      const download = await fetch(
+        `https://api.telegram.org/file/bot${botToken}/${filePath}`,
+      );
+      if (!download.ok) {
+        return new Response(null, { status: 503 });
+      }
+      const bytes = await download.arrayBuffer();
+      await database.query(
+        "insert into audit_entries (manager, role, target, reason, created_at) values ($1, $2, $3, $4, $5)",
+        [manager.name, "fulfilment", `${ownerId}:${fileId}`, "order_file_access", now()],
+      );
+      return new Response(bytes, {
+        status: 200,
+        headers: { "Content-Type": fileRecord.content_type },
+      });
+    } catch {
+      return new Response(null, { status: 503 });
+    }
   };
 
   const handleRefundDecision = async (request: Request): Promise<Response> => {
@@ -1536,6 +1679,11 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
     const orderFile = url.pathname.match(/^\/managers\/orders\/([^/]+)\/files\/([^/]+)$/);
     if (request.method === "GET" && orderFile) {
       return handleFile(request, "orderId", decodeURIComponent(orderFile[1]), decodeURIComponent(orderFile[2]));
+    }
+
+    const orderDetail = url.pathname.match(/^\/managers\/orders\/([^/]+)$/);
+    if (request.method === "GET" && orderDetail) {
+      return database ? handleOrderDetail(request, decodeURIComponent(orderDetail[1])) : new Response(null, { status: 503 });
     }
 
     const revisionFile = url.pathname.match(/^\/managers\/revision-requests\/([^/]+)\/files\/([^/]+)$/);
