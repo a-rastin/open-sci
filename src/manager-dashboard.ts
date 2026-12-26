@@ -246,6 +246,10 @@ const ORDER_ACCESS_SCHEMA = `
     created_at timestamptz not null default now()
   );
   create unique index if not exists revision_requests_open_unique on revision_requests(order_id) where status = 'open';
+  alter table revision_requests add column if not exists kind text not null default 'free';
+  alter table revision_requests add column if not exists fee_stars integer not null default 0;
+  alter table revision_requests add column if not exists reviewed_content_version integer;
+  alter table revision_requests add column if not exists payment_status text not null default 'unpaid';
 `;
 
 const DELIVERABLE_PACKAGES: Record<string, { packageName: string; members: string[] }> = {
@@ -1071,8 +1075,9 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
         submitted_at: Date | string;
         kind: string;
         fee_stars: number | string;
+        payment_status: string;
       }>(
-        "select id, order_id, status, content, content_version, submitted_at, kind, fee_stars from revision_requests where order_id = $1 order by submitted_at, id",
+        "select id, order_id, status, content, content_version, submitted_at, kind, fee_stars, payment_status from revision_requests where order_id = $1 order by submitted_at, id",
         [orderId],
       );
       await database.query(
@@ -1137,6 +1142,7 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
             submitted_at: new Date(revision.submitted_at).toISOString(),
             kind: revision.kind,
             fee_stars: Number(revision.fee_stars),
+            payment_status: revision.payment_status,
           })),
           cancellation: order.cancellation_decision
             ? {
@@ -3597,6 +3603,105 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
     );
   };
 
+  const handleReviewRevisionRequest = async (
+    request: Request,
+    revisionRequestId: string,
+  ): Promise<Response> => {
+    const token = readCookie(request, "manager_session");
+    const session = token ? sessions.get(token) : undefined;
+    const currentTime = now().getTime();
+    if (
+      session &&
+      (currentTime - session.lastActivityAt >= IDLE_TIMEOUT_MS ||
+        currentTime - session.signedInAt >= ABSOLUTE_TIMEOUT_MS)
+    ) {
+      if (token) sessions.delete(token);
+      return new Response(null, { status: 401 });
+    }
+    const manager = session
+      ? managers.find((candidate) => candidate.name === session.name)
+      : undefined;
+    if (!manager) {
+      return new Response(null, { status: 401 });
+    }
+    session.lastActivityAt = currentTime;
+
+    const csrfCookie = readCookie(request, "manager_csrf");
+    const csrfHeader = request.headers.get("x-csrf-token");
+    if (!csrfCookie || !csrfHeader || !safeEqual(csrfCookie, csrfHeader)) {
+      return new Response(null, { status: 403 });
+    }
+
+    if (!manager.permissions?.includes("fulfilment")) {
+      return new Response(null, { status: 403 });
+    }
+    if (!database) {
+      return new Response(null, { status: 503 });
+    }
+
+    let form: FormData;
+    try {
+      form = await request.formData();
+    } catch {
+      return new Response(null, { status: 400 });
+    }
+    const rawVersion = String(form.get("content_version") ?? "");
+    const contentVersion = /^[1-9]\d*$/.test(rawVersion)
+      ? Number(rawVersion)
+      : Number.NaN;
+    if (!Number.isSafeInteger(contentVersion)) {
+      return new Response(null, { status: 422 });
+    }
+
+    try {
+      await ensureOrderAccessSchema();
+      const status = await database.transaction(async (tx) => {
+        const rows = await tx.query<{
+          id: string;
+          status: string;
+          content_version: number | string;
+        }>(
+          "select id, status, content_version from revision_requests where id = $1 for update",
+          [revisionRequestId],
+        );
+        const revision = rows.rows[0];
+        if (!revision) {
+          return 404;
+        }
+        if (revision.status !== "open") {
+          return 409;
+        }
+        if (Number(revision.content_version) !== contentVersion) {
+          return 409;
+        }
+        await tx.query(
+          "update revision_requests set reviewed_content_version = $2 where id = $1",
+          [revisionRequestId, contentVersion],
+        );
+        await tx.query(
+          "insert into audit_entries (manager, role, target, reason, created_at) values ($1, $2, $3, $4, $5)",
+          [
+            manager.name,
+            "fulfilment",
+            `revision_review:${revisionRequestId}`,
+            "revision_request_reviewed",
+            now(),
+          ],
+        );
+        return 200;
+      });
+      if (status !== 200) {
+        return new Response(null, { status });
+      }
+      return Response.json(
+        { outcome: "revision_request_reviewed" },
+        { status: 200 },
+      );
+    } catch {
+      return new Response(null, { status: 503 });
+    }
+  };
+
   const handleDashboardRequest = async (request: Request): Promise<Response> => {
     const url = new URL(request.url);
 
@@ -3638,6 +3743,16 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
     const orderDetail = url.pathname.match(/^\/managers\/orders\/([^/]+)$/);
     if (request.method === "GET" && orderDetail) {
       return database ? handleOrderDetail(request, decodeURIComponent(orderDetail[1])) : new Response(null, { status: 503 });
+    }
+
+    const revisionReview = url.pathname.match(/^\/managers\/revision-requests\/([^/]+)\/review$/);
+    if (request.method === "POST" && revisionReview) {
+      return database
+        ? handleReviewRevisionRequest(
+            request,
+            decodeURIComponent(revisionReview[1]),
+          )
+        : new Response(null, { status: 503 });
     }
 
     const revisionFile = url.pathname.match(/^\/managers\/revision-requests\/([^/]+)\/files\/([^/]+)$/);

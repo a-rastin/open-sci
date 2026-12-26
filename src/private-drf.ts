@@ -60,6 +60,7 @@ type VerifyContactBody = {
   option?: unknown;
   funding?: unknown;
   expected_split?: unknown;
+  revision_request_id?: unknown;
   amount?: unknown;
   file?: {
     file_id?: unknown;
@@ -1098,6 +1099,8 @@ const SCHEMA = `
   );
   alter table revision_requests add column if not exists kind text not null default 'free';
   alter table revision_requests add column if not exists fee_stars integer not null default 0;
+  alter table revision_requests add column if not exists reviewed_content_version integer;
+  alter table revision_requests add column if not exists payment_status text not null default 'unpaid';
   create unique index if not exists revision_requests_open_unique on revision_requests(order_id) where status = 'open';
 `;
 
@@ -3724,9 +3727,12 @@ export function createPrivateDrfHandler({
       const actorId = body.actor?.telegram_id;
       const draftId = body.draft_id;
       const requestOrderId = body.order_id;
+      const revisionRequestId = body.revision_request_id;
       const hasDraft = typeof draftId === "string" && draftId.length > 0;
       const hasOrder =
         typeof requestOrderId === "string" && requestOrderId.length > 0;
+      const hasRevision =
+        typeof revisionRequestId === "string" && revisionRequestId.length > 0;
       const version = body.version;
       const funding = body.funding;
       const expectedSplit =
@@ -3745,7 +3751,7 @@ export function createPrivateDrfHandler({
         body.chat?.id !== actorId ||
         typeof body.update_id !== "number" ||
         !Number.isSafeInteger(body.update_id) ||
-        hasDraft === hasOrder ||
+        [hasDraft, hasOrder, hasRevision].filter(Boolean).length !== 1 ||
         typeof version !== "number" ||
         !Number.isSafeInteger(version) ||
         (funding !== "xtr" && funding !== "wallet") ||
@@ -3780,6 +3786,7 @@ export function createPrivateDrfHandler({
             body.chat?.type,
             draftId ?? null,
             requestOrderId ?? null,
+            revisionRequestId ?? null,
             version,
             funding,
             expectedSplit?.wallet_amount ?? null,
@@ -3794,6 +3801,7 @@ export function createPrivateDrfHandler({
         split?: {
           draft_id?: string;
           order_id?: string;
+          revision_request_id?: string;
           funding: string;
           amount_due: number;
           spendable_stars: number;
@@ -3843,6 +3851,199 @@ export function createPrivateDrfHandler({
             return { status: 403, outcome: "forbidden" };
           }
           const customerId = association.rows[0].customer_id;
+          if (hasRevision) {
+            const revisionId = revisionRequestId as string;
+            const revisionRows = await tx.query<{
+              id: string;
+              order_id: string;
+              status: string;
+              kind: string;
+              fee_stars: number | string;
+              content_version: number | string;
+              reviewed_content_version: number | string | null;
+              payment_status: string;
+              customer_id: string;
+              draft_id: string;
+              service: string;
+            }>(
+              "select rr.id, rr.order_id, rr.status, rr.kind, rr.fee_stars, rr.content_version, rr.reviewed_content_version, rr.payment_status, o.customer_id, o.draft_id, o.service from revision_requests rr join orders o on o.id = rr.order_id where rr.id = $1 for update of rr",
+              [revisionId],
+            );
+            const revision = revisionRows.rows[0];
+            if (!revision || revision.customer_id !== customerId) {
+              await releaseCommitKey();
+              return { status: 404, outcome: "not_found" };
+            }
+            if (
+              revision.status !== "open" ||
+              revision.kind !== "paid" ||
+              revision.payment_status === "settled"
+            ) {
+              await releaseCommitKey();
+              return { status: 409, outcome: "conflict" };
+            }
+            if (Number(revision.content_version) !== version) {
+              await releaseCommitKey();
+              return { status: 409, outcome: "stale_version" };
+            }
+            if (
+              revision.reviewed_content_version == null ||
+              Number(revision.reviewed_content_version) !==
+                Number(revision.content_version)
+            ) {
+              await releaseCommitKey();
+              return { status: 409, outcome: "review_required" };
+            }
+            const fee = Number(revision.fee_stars);
+            if (!Number.isSafeInteger(fee) || fee <= 0) {
+              await releaseCommitKey();
+              return { status: 422, outcome: "invalid_quote" };
+            }
+            const balance = await tx.query<{ spendable: number | string }>(
+              "select (coalesce((select sum(amount) from wallet_grants where customer_id = $1), 0) - coalesce((select sum(amount) from wallet_spends where customer_id = $1), 0) - coalesce((select sum(amount) from wallet_holds where customer_id = $1 and status = 'active'), 0))::int as spendable",
+              [customerId],
+            );
+            const spendable = Number(balance.rows[0]?.spendable ?? 0);
+            const walletAmount =
+              funding === "wallet" ? Math.min(spendable, fee) : 0;
+            const split = {
+              revision_request_id: revisionId,
+              funding,
+              amount_due: fee,
+              spendable_stars: spendable,
+              wallet_amount: walletAmount,
+              xtr_amount: fee - walletAmount,
+            };
+            if (
+              body.action === "commit-checkout" &&
+              expectedSplit &&
+              (expectedSplit.wallet_amount !== split.wallet_amount ||
+                expectedSplit.xtr_amount !== split.xtr_amount)
+            ) {
+              await releaseCommitKey();
+              return { status: 200, outcome: "checkout_split_changed", split };
+            }
+            if (body.action === "commit-checkout") {
+              if (split.xtr_amount === 0) {
+                const allocations = await allocateWalletCredit(
+                  tx,
+                  customerId,
+                  split.wallet_amount,
+                );
+                if (!allocations) {
+                  await releaseCommitKey();
+                  return { status: 409, outcome: "conflict" };
+                }
+                for (const allocation of allocations) {
+                  await tx.query(
+                    "insert into wallet_spends (id, customer_id, order_id, grant_id, amount, created_at) values ($1, $2, $3, $4, $5, $6)",
+                    [
+                      randomUUID(),
+                      customerId,
+                      revision.order_id,
+                      allocation.grant_id,
+                      allocation.amount,
+                      now(),
+                    ],
+                  );
+                }
+                await tx.query(
+                  "update revision_requests set payment_status = 'settled' where id = $1",
+                  [revisionId],
+                );
+                if (commitIdempotencyKey) {
+                  await tx.query(
+                    "update idempotency_keys set status = $2, outcome = $3, customer_id = $4, draft_id = $5 where idempotency_key = $1",
+                    [
+                      commitIdempotencyKey,
+                      200,
+                      "checkout_committed",
+                      customerId,
+                      revision.draft_id,
+                    ],
+                  );
+                }
+                return { status: 200, outcome: "checkout_committed" };
+              }
+              const allocations =
+                split.wallet_amount > 0
+                  ? await allocateWalletCredit(
+                      tx,
+                      customerId,
+                      split.wallet_amount,
+                    )
+                  : [];
+              if (!allocations) {
+                await releaseCommitKey();
+                return { status: 409, outcome: "conflict" };
+              }
+              const attemptId = randomUUID();
+              const payloadToken = randomBytes(18).toString("base64url");
+              const invoice = {
+                title: `پرداخت اصلاحیه ${SERVICE_LABELS[revision.service] ?? revision.service}`,
+                description: "پرداخت هزینه اصلاحیه",
+                payload: payloadToken,
+                provider_token: "",
+                currency: "XTR",
+                prices: [{ label: "اصلاحیه", amount: split.xtr_amount }],
+              };
+              await tx.query(
+                "insert into settlement_attempts (id, customer_id, draft_id, subject, payer_telegram_id, funding, amount, payload_token, invoice, created_at) values ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10)",
+                [
+                  attemptId,
+                  customerId,
+                  revision.draft_id,
+                  `paid_revision:${revisionId}`,
+                  actorId,
+                  "xtr",
+                  split.xtr_amount,
+                  payloadToken,
+                  JSON.stringify(invoice),
+                  now(),
+                ],
+              );
+              for (const allocation of allocations) {
+                await tx.query(
+                  "insert into wallet_holds (id, customer_id, attempt_id, grant_id, amount, created_at) values ($1, $2, $3, $4, $5, $6)",
+                  [
+                    randomUUID(),
+                    customerId,
+                    attemptId,
+                    allocation.grant_id,
+                    allocation.amount,
+                    now(),
+                  ],
+                );
+              }
+              if (commitIdempotencyKey) {
+                await tx.query(
+                  "update idempotency_keys set status = $2, outcome = $3, customer_id = $4, attempt_id = $5, draft_id = $6 where idempotency_key = $1",
+                  [
+                    commitIdempotencyKey,
+                    200,
+                    "invoice_issued",
+                    customerId,
+                    attemptId,
+                    revision.draft_id,
+                  ],
+                );
+              }
+              return { status: 200, outcome: "invoice_issued", invoice };
+            }
+            if (commitIdempotencyKey) {
+              await tx.query(
+                "update idempotency_keys set status = $2, outcome = $3, customer_id = $4, draft_id = $5 where idempotency_key = $1",
+                [
+                  commitIdempotencyKey,
+                  200,
+                  "checkout_proposed",
+                  customerId,
+                  revision.draft_id,
+                ],
+              );
+            }
+            return { status: 200, outcome: "checkout_proposed", split };
+          }
           if (hasOrder) {
             const orderId = requestOrderId as string;
             if (body.action === "commit-checkout") {
@@ -4281,6 +4482,9 @@ export function createPrivateDrfHandler({
         }
         if (result.outcome === "stale_version") {
           return Response.json({ outcome: "stale_version" }, { status: 409 });
+        }
+        if (result.outcome === "review_required") {
+          return Response.json({ outcome: "review_required" }, { status: 409 });
         }
         if (result.outcome === "invalid_quote") {
           return Response.json({ outcome: "invalid_quote" }, { status: 422 });
@@ -4796,13 +5000,54 @@ export function createPrivateDrfHandler({
               };
             }
             if (attempt.subject.startsWith("paid_revision:")) {
+              const revisionId = attempt.subject.slice(
+                "paid_revision:".length,
+              );
+              const revisionRows = await tx.query<{ order_id: string }>(
+                "select order_id from revision_requests where id = $1 for update",
+                [revisionId],
+              );
+              const revision = revisionRows.rows[0];
+              if (!revision) {
+                return markInapplicable();
+              }
+              const holds = await tx.query<{
+                grant_id: string;
+                amount: number | string;
+              }>(
+                "select grant_id, amount from wallet_holds where attempt_id = $1 and customer_id = $2 and status = 'active' order by grant_id for update",
+                [attempt.id, attempt.customer_id],
+              );
+              for (const hold of holds.rows) {
+                await tx.query(
+                  "insert into wallet_spends (id, customer_id, order_id, grant_id, amount, created_at) values ($1, $2, $3, $4, $5, $6)",
+                  [
+                    randomUUID(),
+                    attempt.customer_id,
+                    revision.order_id,
+                    hold.grant_id,
+                    Number(hold.amount),
+                    now(),
+                  ],
+                );
+              }
+              if (holds.rows.length > 0) {
+                await tx.query(
+                  "delete from wallet_holds where attempt_id = $1 and status = 'active'",
+                  [attempt.id],
+                );
+              }
               await tx.query(
                 "update settlement_attempts set status = 'settled' where id = $1",
                 [attempt.id],
               );
               await tx.query(
-                "update payment_events set outcome = 'settled' where telegram_charge_id = $1",
-                [chargeId],
+                "update revision_requests set payment_status = 'settled' where id = $1",
+                [revisionId],
+              );
+              await tx.query(
+                "update payment_events set outcome = 'settled', order_id = $2 where telegram_charge_id = $1",
+                [chargeId, revision.order_id],
               );
               return { status: 200, outcome: "settled" };
             }
@@ -5205,8 +5450,9 @@ export function createPrivateDrfHandler({
             submitted_at: Date | string;
             kind: string;
             fee_stars: number | string;
+            payment_status: string;
           }>(
-            "select id, order_id, status, content, content_version, submitted_at, kind, fee_stars from revision_requests where order_id = $1 order by submitted_at, id",
+            "select id, order_id, status, content, content_version, submitted_at, kind, fee_stars, payment_status from revision_requests where order_id = $1 order by submitted_at, id",
             [orderId],
           );
           return rows.rows.map((row) => ({
@@ -5218,6 +5464,7 @@ export function createPrivateDrfHandler({
             submitted_at: new Date(row.submitted_at).toISOString(),
             kind: row.kind,
             fee_stars: Number(row.fee_stars),
+            payment_status: row.payment_status,
           }));
         };
         const toOrderView = async (row: {
