@@ -1,0 +1,13 @@
+# 02: Settle a Quote Deposit with Telegram Stars
+
+**What to build:** Let a Customer pay the locked Deposit with Telegram Stars and see one confirmed Order with two distinct Installment Payments. Establish the settlement interface that other charge subjects reuse.
+
+**Blocked by:** [Spec 01 ticket 07 — Keep paid outcomes independent of channel membership](../spec-01/ticket-07.md); [Spec 02 ticket 05 — Quote article writing from a private source upload](../spec-02/ticket-05.md).
+
+**Status:** ready-for-agent
+
+- [ ] From a live Order Draft with a locked Quote, the Customer sees the exact XTR Deposit and can request a native invoice through private DRF. Keep at most one active attempt per charge subject. The invoice has one price line, an empty provider token, and an opaque payer-bound correlation token with no intake or phone data.
+- [ ] Pre-checkout validates membership, current association, payer, token, currency, amount, subject eligibility, and time. New approval is allowed for 15 minutes from issuance, capped at draft expiry. Persist the decision before answering, replay it for the same query, and reject another query reusing an approved attempt. Fail closed within a shorter internal deadline than Telegram’s ten seconds. Invoice issuance and approval create no Order or settlement.
+- [ ] Ingest authenticated native success and refund events without a membership or current-association gate. Acknowledge only after durable ingestion or outcome; return retryable failure when PostgreSQL cannot record the event. Enforce one application per Telegram charge ID, even across distinct updates. Persist a verified but inapplicable charge and its original payer for compensation; tickets 05–06 complete the stale-charge flow and reconciliation.
+- [ ] On applicable success recheck payer, expected XTR, attempt, and subject under locks. Use database transition time after locks; an expired or discarded draft cannot confirm. Atomically move confirmed intake into one Order awaiting Manager Acceptance, commit its locked Quote, record a settled Deposit and outstanding Final Payment at the locked amounts, and persist any pending archive work. Expose the result without raw payer or charge identifiers. Spec 04 owns archive execution, full Order history, Final Payment readiness, and freezing referral attribution at the Deposit transition.
+- [ ] TypeScript/Vitest drives private DRF and native Telegram updates with local PostgreSQL and controlled Telegram outcomes. Cover invalid invoice fields, query replay, a different query against an approved attempt, duplicate charge IDs, no Order on pre-checkout, PostgreSQL failure, and the two installment amounts after a valid Deposit.
