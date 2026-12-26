@@ -67,6 +67,7 @@ name: index
 
 ## O
 
+- [Order history](order-history.md) — settled-Deposit visibility, opaque Customer-scoped detail reads, redacted projections, bounded paging, callback rechecks, and Persian command alias
 - [Order intake](order-intake.md) — one live draft, expiry and discard cleanup with Deposit attempt invalidation, stale callback and invalid-input/upload prompt recovery, editing comments accepting text/file/both, and text-only extra-details attachment rejection
 
 ## P
