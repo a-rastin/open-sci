@@ -2884,7 +2884,7 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
             return { status: 409, workId: "" };
           }
           const deliverableRows = await tx.query<{ id: string }>(
-            "select id from deliverables where order_id = $1 and version = $2 and archive_file_id is not null",
+            "select id from deliverables where order_id = $1 and version = $2 and coalesce(archive_file_id, '') <> ''",
             [orderId, order.selected_deliverable_version],
           );
           if (deliverableRows.rows.length === 0) {
