@@ -3139,6 +3139,20 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
           [orderId],
         );
         if (ambiguousWork.rows.length === 0) {
+          if (deliveredEvidence) {
+            const duplicateRows = await tx.query<{ id: string }>(
+              "select da.id from delivery_attempts da join work_items wi on wi.id = da.work_id where wi.order_id = $1 and da.status = 'succeeded' and da.destination_chat_id = $2 and da.archive_file_id = $3 and da.telegram_message_id = $4 limit 1",
+              [
+                orderId,
+                Number(deliveredEvidence.chat.id),
+                deliveredEvidence.document.file_id,
+                Number(deliveredEvidence.message_id),
+              ],
+            );
+            if (duplicateRows.rows.length > 0) {
+              return 200;
+            }
+          }
           return 409;
         }
         const revisionWork = ambiguousWork.rows.find(
