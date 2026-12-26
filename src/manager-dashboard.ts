@@ -1004,6 +1004,7 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
 
     try {
       await ensureOrderAccessSchema();
+      await ensureRefundSchema();
       const orderRows = await database.query<{
         id: string;
         service: string;
@@ -1082,6 +1083,24 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
           }
         }
       }
+      const paymentRows = await database.query<{
+        kind: string;
+        status: string;
+        amount: number | string;
+      }>("select kind, status, amount from installment_payments where order_id = $1 order by created_at, id", [orderId]);
+      const refundRequestRows = await database.query<{ id: string; status: string }>(
+        "select id, status from refund_requests where order_id = $1 order by created_at, id",
+        [orderId],
+      );
+      const refundAttemptRows = await database.query<{
+        id: string;
+        refund_request_id: string;
+        status: string;
+        amount: number | string;
+      }>(
+        "select id, refund_request_id, status, amount from refund_attempts where refund_request_id in (select id from refund_requests where order_id = $1) order by created_at, id",
+        [orderId],
+      );
       const revisionRows = await database.query<{
         id: string;
         order_id: string;
@@ -1121,7 +1140,22 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
             order.due_at != null &&
             new Date(order.due_at).getTime() < now().getTime(),
           quote: order.quote,
-          intake: order.intake,
+          payments: paymentRows.rows.map((payment) => ({
+            kind: payment.kind,
+            status: payment.status,
+            amount: Number(payment.amount),
+          })),
+          refund_requests: refundRequestRows.rows.map((refundRequest) => ({
+            id: refundRequest.id,
+            status: refundRequest.status,
+            attempts: refundAttemptRows.rows
+              .filter((attempt) => attempt.refund_request_id === refundRequest.id)
+              .map((attempt) => ({
+                id: attempt.id,
+                status: attempt.status,
+                amount: Number(attempt.amount),
+              })),
+          })),
           files: fileRows.rows.map((file) => ({
             id: file.id,
             content_type: file.content_type,
