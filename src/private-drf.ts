@@ -1106,6 +1106,7 @@ const SCHEMA = `
   alter table revision_requests add column if not exists confirmed_at timestamptz;
   alter table revision_requests add column if not exists due_at timestamptz;
   alter table revision_requests add column if not exists reason text;
+  alter table revision_requests add column if not exists delivered_at timestamptz;
   create unique index if not exists revision_requests_open_unique on revision_requests(order_id) where status = 'open';
   create unique index if not exists revision_requests_free_unique on revision_requests(order_id) where kind = 'free' and status not in ('declined', 'withdrawn');
   create table if not exists revision_files (
@@ -2181,8 +2182,8 @@ export function createPrivateDrfHandler({
             );
             if (isRevisionDelivery) {
               const updatedRevision = await tx.query<{ id: string }>(
-                "update revision_requests set status = 'delivered' where id = $1 and order_id = $2 and status = 'confirmed' returning id",
-                [revisionRequestId, work.order_id],
+                "update revision_requests set status = 'delivered', delivered_at = coalesce(delivered_at, $3) where id = $1 and order_id = $2 and status = 'confirmed' returning id",
+                [revisionRequestId, work.order_id, deliveredAt],
               );
               if (updatedRevision.rows.length === 0) {
                 throw new Error("revision_request_not_confirmed");

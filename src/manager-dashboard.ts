@@ -259,6 +259,7 @@ const ORDER_ACCESS_SCHEMA = `
   alter table revision_requests add column if not exists confirmed_at timestamptz;
   alter table revision_requests add column if not exists due_at timestamptz;
   alter table revision_requests add column if not exists reason text;
+  alter table revision_requests add column if not exists delivered_at timestamptz;
   create table if not exists revision_files (
     id text primary key,
     revision_request_id text not null references revision_requests(id),
@@ -3332,8 +3333,8 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
               return 409;
             }
             const updatedRevision = await tx.query<{ id: string }>(
-              "update revision_requests set status = 'delivered' where id = $1 and order_id = $2 and status = 'confirmed' returning id",
-              [revisionWork.revision_request_id, orderId],
+              "update revision_requests set status = 'delivered', delivered_at = coalesce(delivered_at, $3) where id = $1 and order_id = $2 and status = 'confirmed' returning id",
+              [revisionWork.revision_request_id, orderId, now()],
             );
             if (updatedRevision.rows.length === 0) {
               return 409;
