@@ -3664,34 +3664,8 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
       (currentTime - session.lastActivityAt >= IDLE_TIMEOUT_MS ||
         currentTime - session.signedInAt >= ABSOLUTE_TIMEOUT_MS)
     ) {
-      if (
-        action === "decline" &&
-        database &&
-        currentTime - session.signedInAt < ABSOLUTE_TIMEOUT_MS
-      ) {
-        try {
-          await ensureOrderAccessSchema();
-          const rows = await database.query<{ status: string }>(
-            "select status from revision_requests where id = $1",
-            [revisionRequestId],
-          );
-          if (rows.rows[0] && rows.rows[0].status !== "open") {
-            return new Response(null, { status: 409 });
-          }
-          if (rows.rows[0] && rows.rows[0].status === "open") {
-            session.lastActivityAt = currentTime;
-          } else {
-            if (token) sessions.delete(token);
-            return new Response(null, { status: 401 });
-          }
-        } catch {
-          if (token) sessions.delete(token);
-          return new Response(null, { status: 401 });
-        }
-      } else {
-        if (token) sessions.delete(token);
-        return new Response(null, { status: 401 });
-      }
+      if (token) sessions.delete(token);
+      return new Response(null, { status: 401 });
     }
     const manager = session
       ? managers.find((candidate) => candidate.name === session.name)

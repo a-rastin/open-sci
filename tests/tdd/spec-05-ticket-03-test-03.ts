@@ -464,8 +464,9 @@ test("closing an unpaid Paid Revision Request before confirmation by Customer wi
     expect(await readWallet()).toBe(0);
 
     currentTimeMs = DECLINE_MS;
+    const declineManager = await signInManager("manager-fulfilment");
     const declined = await postRevisionAction(
-      fulfilment,
+      declineManager,
       declineRevision.id,
       "decline",
       { content_version: "1", reason: DECLINE_REASON },

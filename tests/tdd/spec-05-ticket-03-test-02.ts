@@ -393,8 +393,9 @@ test("an authorized Manager can decline an open Revision Request through Unfold 
     );
 
     currentTimeMs = AFTER_CONFIRM_MS;
+    const lateFulfilment = await signInManager("manager-fulfilment");
     const lateDecline = await postRevisionAction(
-      fulfilment,
+      lateFulfilment,
       confirmable.id,
       "decline",
       { content_version: "1", reason: DECLINE_REASON },
