@@ -5306,6 +5306,7 @@ export function createPrivateDrfHandler({
       const actorId = body.actor?.telegram_id;
       const isSubmit = body.action === "submit-revision-request";
       const isEdit = body.action === "edit-revision-request";
+      const isWithdraw = body.action === "withdraw-revision-request";
       const hasFile = body.file !== undefined && body.file !== null;
       const fileId =
         hasFile &&
@@ -5317,7 +5318,7 @@ export function createPrivateDrfHandler({
       const hasContentField = body.content !== undefined;
       const contentText = typeof body.content === "string" ? body.content : "";
       if (
-        (!isSubmit && !isEdit) ||
+        (!isSubmit && !isEdit && !isWithdraw) ||
         typeof actorId !== "number" ||
         !Number.isSafeInteger(actorId) ||
         body.chat?.type !== "private" ||
@@ -5333,7 +5334,10 @@ export function createPrivateDrfHandler({
             typeof body.content_version !== "number" ||
             !Number.isSafeInteger(body.content_version) ||
             body.content_version < 1 ||
-            (contentText.trim().length === 0 && !hasFile)))
+            (contentText.trim().length === 0 && !hasFile))) ||
+        (isWithdraw &&
+          (typeof body.revision_request_id !== "string" ||
+            body.revision_request_id.length === 0))
       ) {
         return Response.json({ outcome: "invalid_request" }, { status: 422 });
       }
@@ -5486,6 +5490,7 @@ export function createPrivateDrfHandler({
             id: string;
             order_id: string;
             status: string;
+            content: string;
             content_version: number | string;
             submitted_at: Date | string;
             kind: string;
@@ -5495,7 +5500,7 @@ export function createPrivateDrfHandler({
             due_at: Date | string | null;
             customer_id: string;
           }>(
-            "select rr.id, rr.order_id, rr.status, rr.content_version, rr.submitted_at, rr.kind, rr.fee_stars, rr.payment_status, rr.confirmed_at, rr.due_at, o.customer_id from revision_requests rr join orders o on o.id = rr.order_id where rr.id = $1 for update of rr",
+            "select rr.id, rr.order_id, rr.status, rr.content, rr.content_version, rr.submitted_at, rr.kind, rr.fee_stars, rr.payment_status, rr.confirmed_at, rr.due_at, o.customer_id from revision_requests rr join orders o on o.id = rr.order_id where rr.id = $1 for update of rr",
             [body.revision_request_id as string],
           );
           const revision = rows.rows[0];
@@ -5504,6 +5509,48 @@ export function createPrivateDrfHandler({
           }
           if (revision.status !== "open") {
             return { status: 409, outcome: "conflict" as const };
+          }
+          if (isWithdraw) {
+            const withdrawn = await tx.query<{
+              id: string;
+              order_id: string;
+              status: string;
+              content: string;
+              content_version: number | string;
+              submitted_at: Date | string;
+              kind: string;
+              fee_stars: number | string;
+              payment_status: string;
+              confirmed_at: Date | string | null;
+              due_at: Date | string | null;
+            }>(
+              "update revision_requests set status = 'withdrawn' where id = $1 returning id, order_id, status, content, content_version, submitted_at, kind, fee_stars, payment_status, confirmed_at, due_at",
+              [revision.id],
+            );
+            const closed = withdrawn.rows[0];
+            return {
+              status: 200,
+              outcome: "revision_request_withdrawn" as const,
+              revision_request: {
+                id: closed.id,
+                order_id: closed.order_id,
+                status: closed.status,
+                content: closed.content,
+                content_version: Number(closed.content_version),
+                submitted_at: new Date(closed.submitted_at).toISOString(),
+                kind: closed.kind,
+                fee_stars: Number(closed.fee_stars),
+                payment_status: closed.payment_status,
+                confirmed_at:
+                  closed.confirmed_at == null
+                    ? null
+                    : new Date(closed.confirmed_at).toISOString(),
+                due_at:
+                  closed.due_at == null
+                    ? null
+                    : new Date(closed.due_at).toISOString(),
+              },
+            };
           }
           if (Number(revision.content_version) !== body.content_version) {
             return { status: 409, outcome: "stale_version" as const };
