@@ -1179,8 +1179,8 @@ export function createPrivateDrfHandler({
       try {
         await ensureSchema();
         const association = await database.query<{ customer_id: string }>(
-          "select customer_id from customer_associations where telegram_id = $1 and (active = true or $2 = 'read-wallet') order by active desc limit 1",
-          [actorId, body.action],
+          "select customer_id from customer_associations where telegram_id = $1 and active = true",
+          [actorId],
         );
         if (association.rows.length === 0) {
           return Response.json({ outcome: "forbidden" }, { status: 403 });

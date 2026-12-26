@@ -128,11 +128,11 @@ test("a Wallet Top-Up closes new pre-checkout approval after 15 minutes from iss
       return result.body.outcome;
     };
 
-    const readWallet = async () => {
+    const readWallet = async (actorId = ACTOR) => {
       const result = await postPrivate("wallet", {
         action: "read-wallet",
-        actor: { telegram_id: ACTOR },
-        chat: { id: ACTOR, type: "private" },
+        actor: { telegram_id: actorId },
+        chat: { id: actorId, type: "private" },
       });
       expect(result.status).toBe(200);
       expect(result.body.outcome).toBe("wallet_read");
@@ -277,7 +277,9 @@ test("a Wallet Top-Up closes new pre-checkout approval after 15 minutes from iss
         400,
       ),
     ).toBe("not_applicable");
-    expect(await readWallet()).toBe(200);
+    // The replacement active association for the same Customer can read the
+    // Wallet, and the revoked-association charge granted no credit.
+    expect(await readWallet(NEW_ACTOR)).toBe(200);
   } finally {
     await database.close();
   }
