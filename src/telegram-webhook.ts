@@ -1308,6 +1308,7 @@ export function createTelegramWebhookHandler({
           ) {
             let text =
               "در حال حاضر امکان نمایش پیشنهاد پرداخت وجود ندارد. لطفاً بعداً تلاش کنید.";
+            let confirmMarkup: Record<string, unknown> | undefined;
             try {
               const response = await fetch(
                 `${privateDrfBaseUrl}/private/v1/payments/checkout`,
@@ -1347,6 +1348,16 @@ export function createTelegramWebhookHandler({
                   `سهم کیف پول: ${body.split.wallet_amount} ستاره`,
                   `سهم پرداخت تلگرام: ${body.split.xtr_amount} ستاره`,
                 ].join("\n");
+                confirmMarkup = {
+                  inline_keyboard: [
+                    [
+                      {
+                        text: "تأیید و پرداخت",
+                        callback_data: `checkout-commit:${draftId}:${version}:${funding}:${body.split.wallet_amount}:${body.split.xtr_amount}`,
+                      },
+                    ],
+                  ],
+                };
               }
             } catch {
               // Keep the fallback Persian response.
@@ -1354,6 +1365,7 @@ export function createTelegramWebhookHandler({
             await callTelegram(botToken, "sendMessage", {
               chat_id: chatId,
               text,
+              ...(confirmMarkup ? { reply_markup: confirmMarkup } : {}),
             });
           }
         }
@@ -1376,6 +1388,7 @@ export function createTelegramWebhookHandler({
           ) {
             let text =
               "پیشنهاد قیمت به‌روزرسانی شده است. لطفاً دوباره انتخاب کنید.";
+            let quoteLocked = false;
             try {
               const response = await fetch(`${privateDrfBaseUrl}/private/v1/intake`, {
                 method: "POST",
@@ -1410,6 +1423,7 @@ export function createTelegramWebhookHandler({
               } | null;
               if (response.ok && body?.outcome === "quote_locked") {
                 text = `انتخاب شما ثبت شد. مبلغ کل: ${body.quote?.total} سکه، پیش‌پرداخت: ${body.quote?.deposit_amount} سکه، پرداخت نهایی: ${body.quote?.final_payment_amount} سکه و زمان تحویل: ${body.quote?.delivery_days} روز.`;
+                quoteLocked = true;
               } else if (
                 response.status === 409 &&
                 body?.outcome === "stale_offer" &&
@@ -1428,7 +1442,28 @@ export function createTelegramWebhookHandler({
             } catch {
               // Keep the fallback Persian response.
             }
-            await callTelegram(botToken, "sendMessage", { chat_id: chatId, text });
+            await callTelegram(botToken, "sendMessage", {
+              chat_id: chatId,
+              text,
+              ...(quoteLocked
+                ? {
+                    reply_markup: {
+                      inline_keyboard: [
+                        [
+                          {
+                            text: "پرداخت با کیف پول",
+                            callback_data: `checkout:${draftId}:${version}:wallet`,
+                          },
+                          {
+                            text: "پرداخت با تلگرام",
+                            callback_data: `checkout:${draftId}:${version}:xtr`,
+                          },
+                        ],
+                      ],
+                    },
+                  }
+                : {}),
+            });
           }
         }
         return new Response(null, { status: 200 });
