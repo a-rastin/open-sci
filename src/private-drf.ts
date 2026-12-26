@@ -871,6 +871,21 @@ const SCHEMA = `
     payer_telegram_id bigint not null,
     created_at timestamptz not null default now()
   );
+  create table if not exists gift_codes (
+    code text primary key,
+    amount integer not null,
+    expires_at timestamptz,
+    redeemed_by text,
+    redeemed_at timestamptz,
+    created_at timestamptz not null default now()
+  );
+  create table if not exists wallet_grants (
+    id text primary key,
+    customer_id text not null references customers(id),
+    source text not null,
+    amount integer not null,
+    created_at timestamptz not null default now()
+  );
 `;
 
 const conflictResult: MutationResult = {
@@ -1123,8 +1138,80 @@ export function createPrivateDrfHandler({
         if (association.rows.length === 0) {
           return Response.json({ outcome: "forbidden" }, { status: 403 });
         }
+        const customerId = association.rows[0].customer_id;
+        if (body.action === "redeem-gift-code") {
+          const code = typeof body.code === "string" ? body.code.trim() : "";
+          if (
+            typeof body.update_id !== "number" ||
+            !Number.isSafeInteger(body.update_id) ||
+            code.length === 0
+          ) {
+            return Response.json({ outcome: "invalid_request" }, { status: 422 });
+          }
+          const redemption = await database.transaction(
+            async (
+              tx,
+            ): Promise<
+              | { outcome: "gift_code_rejected" }
+              | { outcome: "gift_code_redeemed"; creditedStars: number }
+            > => {
+              const gift = await tx.query<{
+                amount: number | string;
+                expires_at: Date | string | null;
+                redeemed_at: Date | string | null;
+              }>(
+                "select amount, expires_at, redeemed_at from gift_codes where code = $1 for update",
+                [code],
+              );
+              const row = gift.rows[0];
+              if (!row || row.redeemed_at !== null) {
+                return { outcome: "gift_code_rejected" };
+              }
+              if (
+                row.expires_at !== null &&
+                now().getTime() >= new Date(row.expires_at).getTime()
+              ) {
+                return { outcome: "gift_code_rejected" };
+              }
+              const amount = Number(row.amount);
+              if (!Number.isSafeInteger(amount) || amount <= 0) {
+                return { outcome: "gift_code_rejected" };
+              }
+              await tx.query(
+                "select id from customers where id = $1 for update",
+                [customerId],
+              );
+              await tx.query(
+                "update gift_codes set redeemed_by = $2, redeemed_at = $3 where code = $1 and redeemed_at is null",
+                [code, customerId, now()],
+              );
+              await tx.query(
+                "insert into wallet_grants (id, customer_id, source, amount, created_at) values ($1, $2, 'gift_code', $3, $4)",
+                [randomUUID(), customerId, amount, now()],
+              );
+              return { outcome: "gift_code_redeemed", creditedStars: amount };
+            },
+          );
+          if (redemption.outcome === "gift_code_rejected") {
+            return Response.json({ outcome: "gift_code_rejected" }, { status: 422 });
+          }
+          return Response.json(
+            {
+              outcome: "gift_code_redeemed",
+              credited_stars: redemption.creditedStars,
+            },
+            { status: 200 },
+          );
+        }
+        const balance = await database.query<{ spendable: number | string }>(
+          "select coalesce(sum(amount), 0)::int as spendable from wallet_grants where customer_id = $1",
+          [customerId],
+        );
         return Response.json(
-          { outcome: "wallet_read", wallet: { spendable_stars: 0 } },
+          {
+            outcome: "wallet_read",
+            wallet: { spendable_stars: Number(balance.rows[0]?.spendable ?? 0) },
+          },
           { status: 200 },
         );
       } catch {
