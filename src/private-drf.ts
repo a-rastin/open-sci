@@ -2842,6 +2842,13 @@ export function createPrivateDrfHandler({
               if (!event) {
                 return { status: 409, outcome: "conflict" };
               }
+              if (kind === "refunded_payment") {
+                await tx.query(
+                  "update payment_events set outcome = 'refund_recorded' where telegram_charge_id = $1",
+                  [chargeId],
+                );
+                return { status: 200, outcome: "refund_recorded" };
+              }
               const order = event.order_id
                 ? await loadOrder(tx, event.order_id)
                 : undefined;
