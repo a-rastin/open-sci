@@ -3198,6 +3198,10 @@ export function createPrivateDrfHandler({
       }
       const actorId = body.actor?.telegram_id;
       const draftId = body.draft_id;
+      const requestOrderId = body.order_id;
+      const hasDraft = typeof draftId === "string" && draftId.length > 0;
+      const hasOrder =
+        typeof requestOrderId === "string" && requestOrderId.length > 0;
       const version = body.version;
       const funding = body.funding;
       const expectedSplit =
@@ -3216,8 +3220,7 @@ export function createPrivateDrfHandler({
         body.chat?.id !== actorId ||
         typeof body.update_id !== "number" ||
         !Number.isSafeInteger(body.update_id) ||
-        typeof draftId !== "string" ||
-        draftId.length === 0 ||
+        hasDraft === hasOrder ||
         typeof version !== "number" ||
         !Number.isSafeInteger(version) ||
         (funding !== "xtr" && funding !== "wallet") ||
@@ -3250,7 +3253,8 @@ export function createPrivateDrfHandler({
             actorId,
             body.chat?.id ?? null,
             body.chat?.type,
-            draftId,
+            draftId ?? null,
+            requestOrderId ?? null,
             version,
             funding,
             expectedSplit?.wallet_amount ?? null,
@@ -3262,7 +3266,8 @@ export function createPrivateDrfHandler({
         status: number;
         outcome: string;
         split?: {
-          draft_id: string;
+          draft_id?: string;
+          order_id?: string;
           funding: string;
           amount_due: number;
           spendable_stars: number;
@@ -3312,6 +3317,159 @@ export function createPrivateDrfHandler({
             return { status: 403, outcome: "forbidden" };
           }
           const customerId = association.rows[0].customer_id;
+          if (hasOrder) {
+            const orderId = requestOrderId as string;
+            if (body.action === "commit-checkout") {
+              const activeApproved = await tx.query(
+                "select 1 from settlement_attempts a join pre_checkout_decisions d on d.attempt_id = a.payload_token and d.approved = true where a.subject = $1 and a.customer_id = $2 and a.status = 'active' limit 1",
+                [`final_payment:${orderId}`, customerId],
+              );
+              if (activeApproved.rows.length > 0) {
+                await releaseCommitKey();
+                return { status: 409, outcome: "conflict" };
+              }
+            }
+            const orderRows = await tx.query<{
+              id: string;
+              customer_id: string;
+              draft_id: string;
+              service: string;
+              status: string;
+              version: number | string;
+              quote: unknown;
+            }>(
+              "select id, customer_id, draft_id, service, status, version, quote from orders where id = $1",
+              [orderId],
+            );
+            const order = orderRows.rows[0];
+            if (!order || order.customer_id !== customerId) {
+              await releaseCommitKey();
+              return { status: 404, outcome: "not_found" };
+            }
+            if (order.status !== "awaiting_final_payment") {
+              await releaseCommitKey();
+              return { status: 409, outcome: "conflict" };
+            }
+            if (Number(order.version) !== version) {
+              await releaseCommitKey();
+              return { status: 409, outcome: "stale_version" };
+            }
+            const orderQuote = parseJsonValue(order.quote) as {
+              final_payment_amount?: unknown;
+            } | null;
+            const finalPayment = orderQuote?.final_payment_amount;
+            if (
+              typeof finalPayment !== "number" ||
+              !Number.isSafeInteger(finalPayment) ||
+              finalPayment <= 0
+            ) {
+              await releaseCommitKey();
+              return { status: 422, outcome: "invalid_quote" };
+            }
+            const balance = await tx.query<{ spendable: number | string }>(
+              "select (coalesce((select sum(amount) from wallet_grants where customer_id = $1), 0) - coalesce((select sum(amount) from wallet_spends where customer_id = $1), 0) - coalesce((select sum(amount) from wallet_holds where customer_id = $1 and status = 'active'), 0))::int as spendable",
+              [customerId],
+            );
+            const spendable = Number(balance.rows[0]?.spendable ?? 0);
+            const walletAmount =
+              funding === "wallet" ? Math.min(spendable, finalPayment) : 0;
+            const split = {
+              order_id: orderId,
+              funding,
+              amount_due: finalPayment,
+              spendable_stars: spendable,
+              wallet_amount: walletAmount,
+              xtr_amount: finalPayment - walletAmount,
+            };
+            if (
+              body.action === "commit-checkout" &&
+              expectedSplit &&
+              (expectedSplit.wallet_amount !== split.wallet_amount ||
+                expectedSplit.xtr_amount !== split.xtr_amount)
+            ) {
+              await releaseCommitKey();
+              return { status: 200, outcome: "checkout_split_changed", split };
+            }
+            if (body.action === "commit-checkout") {
+              if (split.xtr_amount === 0) {
+                await releaseCommitKey();
+                return { status: 409, outcome: "conflict" };
+              }
+              const allocations =
+                split.wallet_amount > 0
+                  ? await allocateWalletCredit(tx, customerId, split.wallet_amount)
+                  : [];
+              if (!allocations) {
+                await releaseCommitKey();
+                return { status: 409, outcome: "conflict" };
+              }
+              const attemptId = randomUUID();
+              const payloadToken = randomBytes(18).toString("base64url");
+              const invoice = {
+                title: `پرداخت نهایی ${SERVICE_LABELS[order.service] ?? order.service}`,
+                description: "پرداخت باقی‌مانده سفارش",
+                payload: payloadToken,
+                provider_token: "",
+                currency: "XTR",
+                prices: [{ label: "پرداخت نهایی", amount: split.xtr_amount }],
+              };
+              await tx.query(
+                "insert into settlement_attempts (id, customer_id, draft_id, subject, payer_telegram_id, funding, amount, payload_token, invoice, created_at) values ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10)",
+                [
+                  attemptId,
+                  customerId,
+                  order.draft_id,
+                  `final_payment:${orderId}`,
+                  actorId,
+                  "xtr",
+                  split.xtr_amount,
+                  payloadToken,
+                  JSON.stringify(invoice),
+                  now(),
+                ],
+              );
+              for (const allocation of allocations) {
+                await tx.query(
+                  "insert into wallet_holds (id, customer_id, attempt_id, grant_id, amount, created_at) values ($1, $2, $3, $4, $5, $6)",
+                  [
+                    randomUUID(),
+                    customerId,
+                    attemptId,
+                    allocation.grant_id,
+                    allocation.amount,
+                    now(),
+                  ],
+                );
+              }
+              if (commitIdempotencyKey) {
+                await tx.query(
+                  "update idempotency_keys set status = $2, outcome = $3, customer_id = $4, attempt_id = $5, draft_id = $6 where idempotency_key = $1",
+                  [
+                    commitIdempotencyKey,
+                    200,
+                    "invoice_issued",
+                    customerId,
+                    attemptId,
+                    order.draft_id,
+                  ],
+                );
+              }
+              return { status: 200, outcome: "invoice_issued", invoice };
+            }
+            if (commitIdempotencyKey) {
+              await tx.query(
+                "update idempotency_keys set status = $2, outcome = $3, customer_id = $4, draft_id = $5 where idempotency_key = $1",
+                [
+                  commitIdempotencyKey,
+                  200,
+                  "checkout_proposed",
+                  customerId,
+                  order.draft_id,
+                ],
+              );
+            }
+            return { status: 200, outcome: "checkout_proposed", split };
+          }
           const draft = await tx.query<OrderDraftRow>(
             "select id, customer_id, service, version, step, started_at, expires_at, answers, offer, quote from order_drafts where id = $1",
             [draftId],
