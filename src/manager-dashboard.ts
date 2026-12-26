@@ -590,6 +590,11 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
         return new Response(null, { status: 400 });
       }
 
+      const totp = String(form.get("totp") ?? "");
+      if (!safeEqual(totp, generateTotp(manager.totpSecret, currentTime))) {
+        return new Response(null, { status: 403 });
+      }
+
       const parseInteger = (raw: FormDataEntryValue | null): number | null => {
         const text = typeof raw === "string" ? raw : "";
         if (!/^-?\d+$/.test(text)) {
