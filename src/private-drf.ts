@@ -968,6 +968,8 @@ const SCHEMA = `
   alter table orders add column if not exists version integer not null default 1;
   alter table orders add column if not exists accepted_at timestamptz;
   alter table orders add column if not exists due_at timestamptz;
+  alter table orders add column if not exists first_delivered_at timestamptz;
+  alter table orders add column if not exists free_revision_closes_at timestamptz;
   create table if not exists order_files (
     id text primary key,
     order_id text not null references orders(id),
@@ -1046,6 +1048,52 @@ const SCHEMA = `
   );
   alter table refund_requests alter column order_id drop not null;
 `;
+
+const addOneTehranMonth = (instant: Date): Date => {
+  const formatter = new Intl.DateTimeFormat("en-US", {
+    timeZone: "Asia/Tehran",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hourCycle: "h23",
+  });
+  const parts = formatter.formatToParts(instant);
+  const part = (type: string) =>
+    Number(parts.find((entry) => entry.type === type)?.value);
+  const year = part("year");
+  const month = part("month");
+  const nextYear = month === 12 ? year + 1 : year;
+  const nextMonth = month === 12 ? 1 : month + 1;
+  const day = Math.min(
+    part("day"),
+    new Date(Date.UTC(nextYear, nextMonth, 0)).getUTCDate(),
+  );
+  const milliseconds = instant.getUTCMilliseconds();
+  const offsetMs =
+    Date.UTC(
+      year,
+      month - 1,
+      part("day"),
+      part("hour"),
+      part("minute"),
+      part("second"),
+      milliseconds,
+    ) - instant.getTime();
+  return new Date(
+    Date.UTC(
+      nextYear,
+      nextMonth - 1,
+      day,
+      part("hour"),
+      part("minute"),
+      part("second"),
+      milliseconds,
+    ) - offsetMs,
+  );
+};
 
 const conflictResult: MutationResult = {
   status: 409,
@@ -1435,6 +1483,139 @@ export function createPrivateDrfHandler({
           return Response.json(
             {
               outcome: completed ? "notification_sent" : "already_processed",
+            },
+            { status: 200 },
+          );
+        }
+        if (work.kind === "delivery") {
+          if (!botToken) {
+            return Response.json(
+              { outcome: "dependency_unavailable" },
+              { status: 503 },
+            );
+          }
+          if (!work.order_id || !work.customer_id) {
+            return Response.json(
+              { outcome: "unsupported_work" },
+              { status: 422 },
+            );
+          }
+          const orderRows = await database.query<{
+            status: string;
+            selected_deliverable_version: number | string | null;
+            archive_file_id: string | null;
+          }>(
+            "select o.status, o.selected_deliverable_version, d.archive_file_id from orders o left join deliverables d on d.order_id = o.id and d.version = o.selected_deliverable_version where o.id = $1 and o.customer_id = $2",
+            [work.order_id, work.customer_id],
+          );
+          const order = orderRows.rows[0];
+          if (
+            !order ||
+            order.selected_deliverable_version == null ||
+            !order.archive_file_id
+          ) {
+            return Response.json(
+              { outcome: "unsupported_work" },
+              { status: 422 },
+            );
+          }
+          const installmentRows = await database.query<{
+            kind: string;
+            status: string;
+          }>(
+            "select kind, status from installment_payments where order_id = $1",
+            [work.order_id],
+          );
+          const settledKinds = new Set(
+            installmentRows.rows
+              .filter((row) => row.status === "settled")
+              .map((row) => row.kind),
+          );
+          if (
+            order.status !== "awaiting_delivery" ||
+            !settledKinds.has("deposit") ||
+            !settledKinds.has("final_payment")
+          ) {
+            return Response.json({ outcome: "delivery_blocked" }, { status: 409 });
+          }
+          const associationRows = await database.query<{
+            telegram_id: number | string;
+          }>(
+            "select telegram_id from customer_associations where customer_id = $1 and active = true limit 1",
+            [work.customer_id],
+          );
+          const destination = Number(associationRows.rows[0]?.telegram_id);
+          if (!Number.isSafeInteger(destination)) {
+            return Response.json(
+              { outcome: "dependency_unavailable" },
+              { status: 503 },
+            );
+          }
+          let response: Response;
+          try {
+            response = await fetch(
+              `https://api.telegram.org/bot${botToken}/sendDocument`,
+              {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                  chat_id: destination,
+                  document: order.archive_file_id,
+                }),
+              },
+            );
+          } catch {
+            return Response.json(
+              { outcome: "dependency_unavailable" },
+              { status: 503 },
+            );
+          }
+          let result: {
+            ok?: boolean;
+            result?: {
+              chat?: { id?: unknown; type?: unknown };
+              document?: { file_id?: unknown };
+            };
+          } | null = null;
+          try {
+            result = (await response.json()) as typeof result;
+          } catch {
+            result = null;
+          }
+          if (
+            !response.ok ||
+            !result?.ok ||
+            Number(result.result?.chat?.id) !== destination ||
+            result.result?.chat?.type !== "private" ||
+            result.result?.document?.file_id !== order.archive_file_id
+          ) {
+            return Response.json(
+              { outcome: "dependency_unavailable" },
+              { status: 503 },
+            );
+          }
+          const deliveredAt = now();
+          const closesAt = addOneTehranMonth(deliveredAt);
+          const completed = await database.transaction(async (tx) => {
+            const updatedWork = await tx.query<{ id: string }>(
+              "update work_items set status = 'completed' where id = $1 and status = 'pending' returning id",
+              [body.work_id],
+            );
+            if (updatedWork.rows.length === 0) {
+              return false;
+            }
+            const updatedOrder = await tx.query<{ id: string }>(
+              "update orders set status = 'delivered', version = version + 1, first_delivered_at = coalesce(first_delivered_at, $2), free_revision_closes_at = coalesce(free_revision_closes_at, $3) where id = $1 and status = 'awaiting_delivery' returning id",
+              [work.order_id, deliveredAt, closesAt],
+            );
+            if (updatedOrder.rows.length === 0) {
+              throw new Error("order_not_awaiting_delivery");
+            }
+            return true;
+          });
+          return Response.json(
+            {
+              outcome: completed ? "deliverable_delivered" : "already_processed",
             },
             { status: 200 },
           );
@@ -4597,6 +4778,8 @@ export function createPrivateDrfHandler({
           created_at: Date | string;
           accepted_at?: Date | string | null;
           due_at?: Date | string | null;
+          first_delivered_at?: Date | string | null;
+          free_revision_closes_at?: Date | string | null;
         }) => ({
           id: row.id,
           service: row.service,
@@ -4609,6 +4792,12 @@ export function createPrivateDrfHandler({
             ? new Date(row.accepted_at).toISOString()
             : null,
           due_at: row.due_at ? new Date(row.due_at).toISOString() : null,
+          first_delivered_at: row.first_delivered_at
+            ? new Date(row.first_delivered_at).toISOString()
+            : null,
+          free_revision_closes_at: row.free_revision_closes_at
+            ? new Date(row.free_revision_closes_at).toISOString()
+            : null,
           overdue:
             row.due_at != null &&
             new Date(row.due_at).getTime() < now().getTime(),
@@ -4631,8 +4820,10 @@ export function createPrivateDrfHandler({
             created_at: Date | string;
             accepted_at: Date | string | null;
             due_at: Date | string | null;
+            first_delivered_at: Date | string | null;
+            free_revision_closes_at: Date | string | null;
           }>(
-            `select id, service, status, quote, version, intake, created_at, accepted_at, due_at from orders where id = $2 and ${confirmedOrderFilter}`,
+            `select id, service, status, quote, version, intake, created_at, accepted_at, due_at, first_delivered_at, free_revision_closes_at from orders where id = $2 and ${confirmedOrderFilter}`,
             [customerId, body.order_id],
           );
           if (orderRows.rows.length === 0) {
@@ -4668,8 +4859,10 @@ export function createPrivateDrfHandler({
           created_at: Date | string;
           accepted_at: Date | string | null;
           due_at: Date | string | null;
+          first_delivered_at: Date | string | null;
+          free_revision_closes_at: Date | string | null;
         }>(
-          `select id, service, status, quote, version, intake, created_at, accepted_at, due_at from orders where ${confirmedOrderFilter} order by created_at desc, id desc limit $2 offset $3`,
+          `select id, service, status, quote, version, intake, created_at, accepted_at, due_at, first_delivered_at, free_revision_closes_at from orders where ${confirmedOrderFilter} order by created_at desc, id desc limit $2 offset $3`,
           [customerId, pageSize, (page - 1) * pageSize],
         );
         const orders = [];
