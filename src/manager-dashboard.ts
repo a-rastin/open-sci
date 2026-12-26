@@ -178,6 +178,8 @@ const ORDER_ACCESS_SCHEMA = `
     created_at timestamptz not null default now()
   );
   alter table orders add column if not exists intake jsonb not null default '{}'::jsonb;
+  alter table orders add column if not exists accepted_at timestamptz;
+  alter table orders add column if not exists due_at timestamptz;
   create table if not exists order_files (
     id text primary key,
     order_id text not null,
@@ -746,6 +748,123 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
           })),
         },
       });
+    } catch {
+      return new Response(null, { status: 503 });
+    }
+  };
+
+  const collectStagedIds = (value: unknown, out: string[]): string[] => {
+    if (Array.isArray(value)) {
+      for (const item of value) {
+        collectStagedIds(item, out);
+      }
+    } else if (value && typeof value === "object") {
+      for (const [key, nested] of Object.entries(value)) {
+        if (key === "staged_id" && typeof nested === "string" && nested.length > 0) {
+          out.push(nested);
+        } else {
+          collectStagedIds(nested, out);
+        }
+      }
+    }
+    return out;
+  };
+
+  const handleAcceptOrder = async (request: Request, orderId: string): Promise<Response> => {
+    const token = readCookie(request, "manager_session");
+    const session = token ? sessions.get(token) : undefined;
+    const currentTime = now().getTime();
+    if (
+      session &&
+      (currentTime - session.lastActivityAt >= IDLE_TIMEOUT_MS || currentTime - session.signedInAt >= ABSOLUTE_TIMEOUT_MS)
+    ) {
+      if (token) sessions.delete(token);
+      return new Response(null, { status: 401 });
+    }
+    const manager = session ? managers.find((candidate) => candidate.name === session.name) : undefined;
+    if (!manager) {
+      return new Response(null, { status: 401 });
+    }
+    session.lastActivityAt = currentTime;
+
+    const csrfCookie = readCookie(request, "manager_csrf");
+    const csrfHeader = request.headers.get("x-csrf-token");
+    if (!csrfCookie || !csrfHeader || !safeEqual(csrfCookie, csrfHeader)) {
+      return new Response(null, { status: 403 });
+    }
+
+    if (!manager.permissions?.includes("fulfilment")) {
+      return new Response(null, { status: 403 });
+    }
+
+    let form: FormData;
+    try {
+      form = await request.formData();
+    } catch {
+      return new Response(null, { status: 400 });
+    }
+    const rawVersion = String(form.get("version") ?? "");
+    const expectedVersion = /^[1-9]\d*$/.test(rawVersion) ? Number(rawVersion) : Number.NaN;
+    if (!Number.isSafeInteger(expectedVersion)) {
+      return new Response(null, { status: 422 });
+    }
+
+    try {
+      await ensureOrderAccessSchema();
+      const status = await database!.transaction(async (tx) => {
+        const orderRows = await tx.query<{
+          status: string;
+          version: number;
+          quote: unknown;
+          intake: unknown;
+        }>(
+          "select status, version, quote, intake from orders where id = $1 for update",
+          [orderId],
+        );
+        if (orderRows.rows.length === 0) {
+          return 404;
+        }
+        const order = orderRows.rows[0];
+        if (Number(order.version) !== expectedVersion) {
+          return 409;
+        }
+        if (order.status !== "awaiting_manager_acceptance") {
+          return 409;
+        }
+        const intake =
+          typeof order.intake === "string" ? JSON.parse(order.intake) : order.intake;
+        const stagedIds = [...new Set(collectStagedIds(intake, []))];
+        if (stagedIds.length > 0) {
+          const missing = await tx.query(
+            "select 1 from unnest($2::text[]) as required(id) where not exists (select 1 from order_files f where f.order_id = $1 and f.id = required.id)",
+            [orderId, stagedIds],
+          );
+          if (missing.rows.length > 0) {
+            return 409;
+          }
+        }
+        const quote =
+          typeof order.quote === "string" ? JSON.parse(order.quote) : order.quote;
+        const deliveryDays = Number((quote as { delivery_days?: unknown } | null)?.delivery_days);
+        if (!Number.isFinite(deliveryDays) || deliveryDays <= 0) {
+          return 409;
+        }
+        const acceptedAt = now();
+        const dueAt = new Date(acceptedAt.getTime() + deliveryDays * 24 * 60 * 60 * 1000);
+        const updated = await tx.query(
+          "update orders set status = 'in_progress', version = version + 1, accepted_at = $3, due_at = $4 where id = $1 and status = 'awaiting_manager_acceptance' and version = $2 returning id",
+          [orderId, expectedVersion, acceptedAt, dueAt],
+        );
+        if (updated.rows.length === 0) {
+          return 409;
+        }
+        await tx.query(
+          "insert into audit_entries (manager, role, target, reason, created_at) values ($1, $2, $3, $4, $5)",
+          [manager.name, "fulfilment", orderId, "order_accepted", acceptedAt],
+        );
+        return 204;
+      });
+      return new Response(null, { status });
     } catch {
       return new Response(null, { status: 503 });
     }
@@ -1679,6 +1798,11 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
     const orderFile = url.pathname.match(/^\/managers\/orders\/([^/]+)\/files\/([^/]+)$/);
     if (request.method === "GET" && orderFile) {
       return handleFile(request, "orderId", decodeURIComponent(orderFile[1]), decodeURIComponent(orderFile[2]));
+    }
+
+    const orderAccept = url.pathname.match(/^\/managers\/orders\/([^/]+)\/accept$/);
+    if (request.method === "POST" && orderAccept) {
+      return database ? handleAcceptOrder(request, decodeURIComponent(orderAccept[1])) : new Response(null, { status: 503 });
     }
 
     const orderDetail = url.pathname.match(/^\/managers\/orders\/([^/]+)$/);

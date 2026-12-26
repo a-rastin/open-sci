@@ -923,6 +923,8 @@ const SCHEMA = `
   alter table orders add column if not exists referrer_customer_id text references customers(id);
   alter table orders add column if not exists intake jsonb not null default '{}'::jsonb;
   alter table orders add column if not exists version integer not null default 1;
+  alter table orders add column if not exists accepted_at timestamptz;
+  alter table orders add column if not exists due_at timestamptz;
   create table if not exists order_files (
     id text primary key,
     order_id text not null references orders(id),
@@ -4235,6 +4237,8 @@ export function createPrivateDrfHandler({
           version: number | string;
           intake: unknown;
           created_at: Date | string;
+          accepted_at?: Date | string | null;
+          due_at?: Date | string | null;
         }) => ({
           id: row.id,
           service: row.service,
@@ -4243,6 +4247,10 @@ export function createPrivateDrfHandler({
           quote: parseJsonValue(row.quote) ?? {},
           intake: parseJsonValue(row.intake) ?? {},
           installments: await loadInstallments(row.id),
+          accepted_at: row.accepted_at
+            ? new Date(row.accepted_at).toISOString()
+            : null,
+          due_at: row.due_at ? new Date(row.due_at).toISOString() : null,
           created_at: new Date(row.created_at).toISOString(),
         });
         const confirmedOrderFilter = `customer_id = $1 and exists (
@@ -4260,8 +4268,10 @@ export function createPrivateDrfHandler({
             version: number | string;
             intake: unknown;
             created_at: Date | string;
+            accepted_at: Date | string | null;
+            due_at: Date | string | null;
           }>(
-            `select id, service, status, quote, version, intake, created_at from orders where id = $2 and ${confirmedOrderFilter}`,
+            `select id, service, status, quote, version, intake, created_at, accepted_at, due_at from orders where id = $2 and ${confirmedOrderFilter}`,
             [customerId, body.order_id],
           );
           if (orderRows.rows.length === 0) {
@@ -4295,8 +4305,10 @@ export function createPrivateDrfHandler({
           version: number | string;
           intake: unknown;
           created_at: Date | string;
+          accepted_at: Date | string | null;
+          due_at: Date | string | null;
         }>(
-          `select id, service, status, quote, version, intake, created_at from orders where ${confirmedOrderFilter} order by created_at desc, id desc limit $2 offset $3`,
+          `select id, service, status, quote, version, intake, created_at, accepted_at, due_at from orders where ${confirmedOrderFilter} order by created_at desc, id desc limit $2 offset $3`,
           [customerId, pageSize, (page - 1) * pageSize],
         );
         const orders = [];
