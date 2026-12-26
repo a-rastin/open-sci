@@ -3124,6 +3124,13 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
           if (Number(order.version) !== expectedVersion) {
             return 409;
           }
+          if (
+            order.status === "delivered" ||
+            order.status === "cancelled" ||
+            order.status === "rejected"
+          ) {
+            return 409;
+          }
           const decidedAt = now();
           await tx.query(
             "update orders set version = version + 1, cancellation_support_request = $2, cancellation_decision = $3, cancellation_reason = $4, cancellation_decided_at = $5 where id = $1",
