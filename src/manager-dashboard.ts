@@ -247,6 +247,7 @@ const ORDER_ACCESS_SCHEMA = `
   );
   create unique index if not exists revision_requests_open_unique on revision_requests(order_id) where status = 'open';
   alter table revision_requests add column if not exists kind text not null default 'free';
+  create unique index if not exists revision_requests_free_unique on revision_requests(order_id) where kind = 'free' and status not in ('declined', 'withdrawn');
   alter table revision_requests add column if not exists fee_stars integer not null default 0;
   alter table revision_requests add column if not exists reviewed_content_version integer;
   alter table revision_requests add column if not exists payment_status text not null default 'unpaid';
