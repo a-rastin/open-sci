@@ -3541,6 +3541,13 @@ export function createPrivateDrfHandler({
                 now().getTime() >=
                   new Date(draftCutoff.rows[0]!.expires_at).getTime();
             }
+            if (attempt && !matchesCharge) {
+              await tx.query(
+                "update payment_events set outcome = 'review_recorded' where telegram_charge_id = $1",
+                [chargeId],
+              );
+              return { status: 200, outcome: "review_recorded" };
+            }
             if (
               attempt &&
               matchesCharge &&
@@ -3755,6 +3762,7 @@ export function createPrivateDrfHandler({
         }
         if (
           result.outcome === "not_applicable" ||
+          result.outcome === "review_recorded" ||
           result.outcome === "refund_recorded" ||
           result.outcome === "compensation_recorded"
         ) {
