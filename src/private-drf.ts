@@ -1551,6 +1551,13 @@ export function createPrivateDrfHandler({
               { status: 503 },
             );
           }
+          const claimed = await database.query<{ id: string }>(
+            "update work_items set status = 'in_progress' where id = $1 and status = 'pending' returning id",
+            [body.work_id],
+          );
+          if (claimed.rows.length === 0) {
+            return Response.json({ outcome: "already_processed" }, { status: 200 });
+          }
           let response: Response;
           try {
             response = await fetch(
@@ -1598,7 +1605,7 @@ export function createPrivateDrfHandler({
           const closesAt = addOneTehranMonth(deliveredAt);
           const completed = await database.transaction(async (tx) => {
             const updatedWork = await tx.query<{ id: string }>(
-              "update work_items set status = 'completed' where id = $1 and status = 'pending' returning id",
+              "update work_items set status = 'completed' where id = $1 and status = 'in_progress' returning id",
               [body.work_id],
             );
             if (updatedWork.rows.length === 0) {
