@@ -1058,6 +1058,24 @@ const SCHEMA = `
     created_at timestamptz not null default now()
   );
   alter table refund_requests alter column order_id drop not null;
+  create table if not exists wallet_refund_allocations (
+    id text primary key,
+    refund_request_id text not null references refund_requests(id),
+    order_id text not null references orders(id),
+    spend_id text not null references wallet_spends(id),
+    grant_id text not null references wallet_grants(id),
+    amount integer not null,
+    created_at timestamptz not null default now()
+  );
+  create table if not exists referral_rewards (
+    order_id text primary key references orders(id),
+    referrer_customer_id text not null references customers(id),
+    referred_customer_id text not null references customers(id),
+    amount integer not null,
+    grant_id text not null references wallet_grants(id),
+    delivered_at timestamptz not null,
+    created_at timestamptz not null default now()
+  );
 `;
 
 export const addOneTehranMonth = (instant: Date): Date => {
@@ -1760,6 +1778,99 @@ export function createPrivateDrfHandler({
             if (updatedOrder.rows.length === 0) {
               throw new Error("order_not_awaiting_delivery");
             }
+            const orderRows = await tx.query<{
+              customer_id: string;
+              referrer_customer_id: string | null;
+              draft_id: string;
+            }>(
+              "select customer_id, referrer_customer_id, draft_id from orders where id = $1",
+              [work.order_id],
+            );
+            const order = orderRows.rows[0];
+            if (
+              order?.referrer_customer_id &&
+              order.referrer_customer_id !== order.customer_id
+            ) {
+              const installments = await tx.query<{ settled: number | string }>(
+                "select count(*)::int as settled from installment_payments where order_id = $1 and kind in ('deposit', 'final_payment') and status = 'settled'",
+                [work.order_id],
+              );
+              if (Number(installments.rows[0]?.settled ?? 0) === 2) {
+                const directRows = await tx.query<{ amount: number | string }>(
+                  `select coalesce(sum(
+                     case when pe.evidence ? 'amount' and (pe.evidence->>'amount') ~ '^[0-9]+$'
+                       then (pe.evidence->>'amount')::int else 0 end
+                   ), 0)::int as amount
+                   from payment_events pe
+                   where pe.order_id = $1 and pe.kind = 'successful_payment' and pe.outcome = 'settled'`,
+                  [work.order_id],
+                );
+                let directXtr = Number(directRows.rows[0]?.amount ?? 0);
+                if (directXtr === 0) {
+                  const attemptRows = await tx.query<{ amount: number | string }>(
+                    `select coalesce(sum(amount), 0)::int as amount from settlement_attempts
+                     where customer_id = $1 and status = 'settled' and funding = 'xtr'
+                       and subject in ('deposit:' || $2, 'final_payment:' || $3)`,
+                    [order.customer_id, order.draft_id, work.order_id],
+                  );
+                  directXtr = Number(attemptRows.rows[0]?.amount ?? 0);
+                }
+                const xtrRefundRows = await tx.query<{ amount: number | string }>(
+                  `select coalesce(sum(ra.amount), 0)::int as amount
+                   from refund_attempts ra
+                   join refund_requests rr on rr.id = ra.refund_request_id
+                   where rr.order_id = $1 and ra.status = 'confirmed'
+                     and ra.telegram_charge_id in (
+                       select telegram_charge_id from payment_events
+                       where order_id = $1 and kind = 'successful_payment' and outcome = 'settled'
+                     )`,
+                  [work.order_id],
+                );
+                directXtr -= Number(xtrRefundRows.rows[0]?.amount ?? 0);
+                const topUpRows = await tx.query<{
+                  consumed: number | string;
+                  refunded: number | string;
+                }>(
+                  `select
+                     coalesce((select sum(ws.amount) from wallet_spends ws
+                       join wallet_grants wg on wg.id = ws.grant_id
+                       where ws.order_id = $1 and wg.source = 'top_up'), 0)::int as consumed,
+                     coalesce((select sum(wra.amount) from wallet_refund_allocations wra
+                       join refund_requests rr on rr.id = wra.refund_request_id
+                       join wallet_spends ws on ws.id = wra.spend_id
+                       join wallet_grants wg on wg.id = ws.grant_id
+                       where wra.order_id = $1 and rr.status = 'confirmed' and wg.source = 'top_up'), 0)::int as refunded`,
+                  [work.order_id],
+                );
+                const topUpNet =
+                  Number(topUpRows.rows[0]?.consumed ?? 0) -
+                  Number(topUpRows.rows[0]?.refunded ?? 0);
+                if (directXtr > 0 || topUpNet > 0) {
+                  const existingReward = await tx.query(
+                    "select 1 from referral_rewards where order_id = $1",
+                    [work.order_id],
+                  );
+                  if (existingReward.rows.length === 0) {
+                    const grantId = randomUUID();
+                    await tx.query(
+                      "insert into wallet_grants (id, customer_id, source, amount, created_at) values ($1, $2, 'referral_reward', $3, $4)",
+                      [grantId, order.referrer_customer_id, 100, deliveredAt],
+                    );
+                    await tx.query(
+                      "insert into referral_rewards (order_id, referrer_customer_id, referred_customer_id, amount, grant_id, delivered_at) values ($1, $2, $3, $4, $5, $6)",
+                      [
+                        work.order_id,
+                        order.referrer_customer_id,
+                        order.customer_id,
+                        100,
+                        grantId,
+                        deliveredAt,
+                      ],
+                    );
+                  }
+                }
+              }
+            }
             return true;
           });
           return Response.json(
@@ -2253,8 +2364,15 @@ export function createPrivateDrfHandler({
           return Response.json({ outcome: "forbidden" }, { status: 403 });
         }
         const customerId = association.rows[0].customer_id;
-        const invited = await database.query<{ invited: number | string }>(
-          "select count(*)::int as invited from referrals where referrer_customer_id = $1 and referred_customer_id is not null",
+        const invited = await database.query<{
+          invited: number | string;
+          qualifying: number | string;
+          earned: number | string;
+        }>(
+          `select
+             (select count(*)::int from referrals where referrer_customer_id = $1 and referred_customer_id is not null) as invited,
+             (select count(*)::int from referral_rewards where referrer_customer_id = $1) as qualifying,
+             (select coalesce(sum(amount), 0)::int from referral_rewards where referrer_customer_id = $1) as earned`,
           [customerId],
         );
         return Response.json(
@@ -2262,8 +2380,8 @@ export function createPrivateDrfHandler({
             outcome: "referral_stats_read",
             stats: {
               invited_customers: Number(invited.rows[0]?.invited ?? 0),
-              qualifying_purchases: 0,
-              earned_stars: 0,
+              qualifying_purchases: Number(invited.rows[0]?.qualifying ?? 0),
+              earned_stars: Number(invited.rows[0]?.earned ?? 0),
             },
           },
           { status: 200 },
