@@ -219,6 +219,17 @@ const ORDER_ACCESS_SCHEMA = `
     created_at timestamptz not null default now(),
     unique (order_id, version)
   );
+  create table if not exists delivery_attempts (
+    id text primary key,
+    work_id text not null references work_items(id),
+    customer_id text not null references customers(id),
+    destination_chat_id bigint not null,
+    archive_file_id text not null,
+    status text not null,
+    telegram_message_id bigint,
+    evidence jsonb,
+    created_at timestamptz not null default now()
+  );
 `;
 
 const DELIVERABLE_PACKAGES: Record<string, { packageName: string; members: string[] }> = {

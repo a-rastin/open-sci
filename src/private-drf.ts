@@ -923,6 +923,17 @@ const SCHEMA = `
     created_at timestamptz not null default now()
   );
   alter table work_items add column if not exists order_id text;
+  create table if not exists delivery_attempts (
+    id text primary key,
+    work_id text not null references work_items(id),
+    customer_id text not null references customers(id),
+    destination_chat_id bigint not null,
+    archive_file_id text not null,
+    status text not null,
+    telegram_message_id bigint,
+    evidence jsonb,
+    created_at timestamptz not null default now()
+  );
   create table if not exists staged_files (
     id text primary key,
     draft_id text not null,
@@ -1594,6 +1605,17 @@ export function createPrivateDrfHandler({
             return target.response;
           }
           const { order, destination } = target;
+          const attemptId = randomUUID();
+          await database.query(
+            "insert into delivery_attempts (id, work_id, customer_id, destination_chat_id, archive_file_id, status) values ($1, $2, $3, $4, $5, 'in_flight')",
+            [
+              attemptId,
+              body.work_id,
+              customerId,
+              destination,
+              order.archive_file_id,
+            ],
+          );
           let response: Response;
           try {
             response = await fetch(
@@ -1612,6 +1634,10 @@ export function createPrivateDrfHandler({
               "update work_items set status = 'review' where id = $1 and status = 'in_progress' returning id",
               [body.work_id],
             );
+            await database.query(
+              "update delivery_attempts set status = 'review' where id = $1 and status = 'in_flight' returning id",
+              [attemptId],
+            );
             return Response.json(
               { outcome: "delivery_review" },
               { status: 503 },
@@ -1620,6 +1646,7 @@ export function createPrivateDrfHandler({
           let result: {
             ok?: boolean;
             result?: {
+              message_id?: unknown;
               chat?: { id?: unknown; type?: unknown };
               document?: { file_id?: unknown };
             };
@@ -1634,6 +1661,10 @@ export function createPrivateDrfHandler({
               "update work_items set status = 'failed' where id = $1 and status = 'in_progress' returning id",
               [body.work_id],
             );
+            await database.query(
+              "update delivery_attempts set status = 'failed' where id = $1 and status = 'in_flight' returning id",
+              [attemptId],
+            );
             return Response.json(
               { outcome: "delivery_failed" },
               { status: 502 },
@@ -1647,6 +1678,10 @@ export function createPrivateDrfHandler({
             await database.query(
               "update work_items set status = 'review' where id = $1 and status = 'in_progress' returning id",
               [body.work_id],
+            );
+            await database.query(
+              "update delivery_attempts set status = 'review' where id = $1 and status = 'in_flight' returning id",
+              [attemptId],
             );
             return Response.json(
               { outcome: "delivery_review" },
@@ -1663,6 +1698,10 @@ export function createPrivateDrfHandler({
             if (updatedWork.rows.length === 0) {
               return false;
             }
+            await tx.query(
+              "update delivery_attempts set status = 'succeeded', telegram_message_id = $2 where id = $1 and status = 'in_flight' returning id",
+              [attemptId, Number(result.result?.message_id)],
+            );
             const updatedOrder = await tx.query<{ id: string }>(
               "update orders set status = 'delivered', version = version + 1, first_delivered_at = coalesce(first_delivered_at, $2), free_revision_closes_at = coalesce(free_revision_closes_at, $3) where id = $1 and status = 'awaiting_delivery' returning id",
               [work.order_id, deliveredAt, closesAt],
