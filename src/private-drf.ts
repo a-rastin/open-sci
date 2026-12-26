@@ -725,6 +725,42 @@ type Tx = {
   query<T>(query: string, params?: unknown[]): Promise<{ rows: T[] }>;
 };
 
+type WalletAllocation = { grant_id: string; amount: number };
+
+const allocateWalletCredit = async (
+  tx: Tx,
+  customerId: string,
+  amount: number,
+): Promise<WalletAllocation[] | null> => {
+  const grants = await tx.query<{ id: string; amount: number | string }>(
+    "select id, amount from wallet_grants where customer_id = $1 order by case when source in ('gift_code', 'referral_reward') then 0 else 1 end, created_at, id for update",
+    [customerId],
+  );
+  const usedRows = await tx.query<{ grant_id: string; used: number | string }>(
+    "select grant_id, coalesce(sum(amount), 0) as used from (select grant_id, amount from wallet_spends where customer_id = $1 union all select grant_id, amount from wallet_holds where customer_id = $1 and status = 'active') used group by grant_id",
+    [customerId],
+  );
+  const usedByGrant = new Map(
+    usedRows.rows.map((row) => [row.grant_id, Number(row.used)]),
+  );
+  const allocations: WalletAllocation[] = [];
+  let remaining = amount;
+  for (const grant of grants.rows) {
+    if (remaining <= 0) {
+      break;
+    }
+    const available =
+      Number(grant.amount) - (usedByGrant.get(grant.id) ?? 0);
+    if (available <= 0) {
+      continue;
+    }
+    const take = Math.min(available, remaining);
+    allocations.push({ grant_id: grant.id, amount: take });
+    remaining -= take;
+  }
+  return remaining === 0 ? allocations : null;
+};
+
 const normalizePhone = (raw: unknown): string | null => {
   if (typeof raw !== "string") {
     return null;
@@ -896,6 +932,15 @@ const SCHEMA = `
     customer_id text not null references customers(id),
     grant_id text not null references wallet_grants(id),
     amount integer not null,
+    created_at timestamptz not null default now()
+  );
+  create table if not exists wallet_holds (
+    id text primary key,
+    customer_id text not null references customers(id),
+    attempt_id text not null,
+    grant_id text not null references wallet_grants(id),
+    amount integer not null,
+    status text not null default 'active',
     created_at timestamptz not null default now()
   );
 `;
@@ -1416,7 +1461,7 @@ export function createPrivateDrfHandler({
           return Response.json({ outcome: "conflict" }, { status: 409 });
         }
         const balance = await database.query<{ spendable: number | string }>(
-          "select (coalesce((select sum(amount) from wallet_grants where customer_id = $1), 0) - coalesce((select sum(amount) from wallet_spends where customer_id = $1), 0))::int as spendable",
+          "select (coalesce((select sum(amount) from wallet_grants where customer_id = $1), 0) - coalesce((select sum(amount) from wallet_spends where customer_id = $1), 0) - coalesce((select sum(amount) from wallet_holds where customer_id = $1 and status = 'active'), 0))::int as spendable",
           [customerId],
         );
         return Response.json(
@@ -2759,9 +2804,23 @@ export function createPrivateDrfHandler({
           ]),
         )
         .digest("hex");
+      type CheckoutResult = {
+        status: number;
+        outcome: string;
+        split?: {
+          draft_id: string;
+          funding: string;
+          amount_due: number;
+          spendable_stars: number;
+          wallet_amount: number;
+          xtr_amount: number;
+        };
+        invoice?: unknown;
+      };
       try {
         await ensureSchema();
-        const result = await database.transaction(async (tx) => {
+        const result = await database.transaction(
+          async (tx): Promise<CheckoutResult> => {
           const releaseCommitKey = async () => {
             if (commitIdempotencyKey) {
               await tx.query(
@@ -2830,7 +2889,7 @@ export function createPrivateDrfHandler({
             return { status: 422, outcome: "invalid_quote" };
           }
           const balance = await tx.query<{ spendable: number | string }>(
-            "select (coalesce((select sum(amount) from wallet_grants where customer_id = $1), 0) - coalesce((select sum(amount) from wallet_spends where customer_id = $1), 0))::int as spendable",
+            "select (coalesce((select sum(amount) from wallet_grants where customer_id = $1), 0) - coalesce((select sum(amount) from wallet_spends where customer_id = $1), 0) - coalesce((select sum(amount) from wallet_holds where customer_id = $1 and status = 'active'), 0))::int as spendable",
             [customerId],
           );
           const spendable = Number(balance.rows[0]?.spendable ?? 0);
@@ -2867,40 +2926,26 @@ export function createPrivateDrfHandler({
               await releaseCommitKey();
               return { status: 422, outcome: "invalid_quote" };
             }
-            const grants = await tx.query<{ id: string; amount: number | string }>(
-              "select id, amount from wallet_grants where customer_id = $1 order by case when source in ('gift_code', 'referral_reward') then 0 else 1 end, created_at, id for update",
-              [customerId],
+            const allocations = await allocateWalletCredit(
+              tx,
+              customerId,
+              split.wallet_amount,
             );
-            const spentRows = await tx.query<{ grant_id: string; spent: number | string }>(
-              "select grant_id, coalesce(sum(amount), 0) as spent from wallet_spends where customer_id = $1 group by grant_id",
-              [customerId],
-            );
-            const spentByGrant = new Map(
-              spentRows.rows.map((spend) => [
-                spend.grant_id,
-                Number(spend.spent),
-              ]),
-            );
-            let remainingToSpend = split.wallet_amount;
-            for (const grant of grants.rows) {
-              if (remainingToSpend <= 0) {
-                break;
-              }
-              const available =
-                Number(grant.amount) - (spentByGrant.get(grant.id) ?? 0);
-              if (available <= 0) {
-                continue;
-              }
-              const take = Math.min(available, remainingToSpend);
-              await tx.query(
-                "insert into wallet_spends (id, customer_id, grant_id, amount, created_at) values ($1, $2, $3, $4, $5)",
-                [randomUUID(), customerId, grant.id, take, now()],
-              );
-              remainingToSpend -= take;
-            }
-            if (remainingToSpend !== 0) {
+            if (!allocations) {
               await releaseCommitKey();
               return { status: 409, outcome: "conflict" };
+            }
+            for (const allocation of allocations) {
+              await tx.query(
+                "insert into wallet_spends (id, customer_id, grant_id, amount, created_at) values ($1, $2, $3, $4, $5)",
+                [
+                  randomUUID(),
+                  customerId,
+                  allocation.grant_id,
+                  allocation.amount,
+                  now(),
+                ],
+              );
             }
             const orderId = randomUUID();
             await tx.query(
@@ -2941,6 +2986,68 @@ export function createPrivateDrfHandler({
             }
             return { status: 200, outcome: "checkout_committed" };
           }
+          if (body.action === "commit-checkout" && split.xtr_amount > 0) {
+            const allocations =
+              split.wallet_amount > 0
+                ? await allocateWalletCredit(tx, customerId, split.wallet_amount)
+                : [];
+            if (!allocations) {
+              await releaseCommitKey();
+              return { status: 409, outcome: "conflict" };
+            }
+            const attemptId = randomUUID();
+            const payloadToken = randomBytes(18).toString("base64url");
+            const invoice = {
+              title: `پرداخت بیعانه ${SERVICE_LABELS[row.service] ?? row.service}`,
+              description: "پرداخت بیعانه برای شروع سفارش",
+              payload: payloadToken,
+              provider_token: "",
+              currency: "XTR",
+              prices: [{ label: "بیعانه", amount: split.xtr_amount }],
+            };
+            await tx.query(
+              "insert into settlement_attempts (id, customer_id, draft_id, subject, payer_telegram_id, funding, amount, payload_token, invoice, created_at) values ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10)",
+              [
+                attemptId,
+                customerId,
+                draftId,
+                `deposit:${draftId}`,
+                actorId,
+                "xtr",
+                split.xtr_amount,
+                payloadToken,
+                JSON.stringify(invoice),
+                now(),
+              ],
+            );
+            for (const allocation of allocations) {
+              await tx.query(
+                "insert into wallet_holds (id, customer_id, attempt_id, grant_id, amount, created_at) values ($1, $2, $3, $4, $5, $6)",
+                [
+                  randomUUID(),
+                  customerId,
+                  attemptId,
+                  allocation.grant_id,
+                  allocation.amount,
+                  now(),
+                ],
+              );
+            }
+            if (commitIdempotencyKey) {
+              await tx.query(
+                "update idempotency_keys set status = $2, outcome = $3, customer_id = $4, attempt_id = $5, draft_id = $6 where idempotency_key = $1",
+                [
+                  commitIdempotencyKey,
+                  200,
+                  "invoice_issued",
+                  customerId,
+                  attemptId,
+                  draftId,
+                ],
+              );
+            }
+            return { status: 200, outcome: "invoice_issued", invoice };
+          }
           const outcome =
             body.action === "commit-checkout"
               ? "checkout_committed"
@@ -2952,7 +3059,8 @@ export function createPrivateDrfHandler({
             );
           }
           return { status: 200, outcome, split };
-        });
+        },
+        );
         if ("split" in result && result.split) {
           return Response.json(
             { outcome: result.outcome, split: result.split },
@@ -2961,6 +3069,15 @@ export function createPrivateDrfHandler({
         }
         if (result.outcome === "checkout_committed") {
           return Response.json({ outcome: "checkout_committed" }, { status: 200 });
+        }
+        if (result.outcome === "invoice_issued") {
+          return Response.json(
+            {
+              outcome: "invoice_issued",
+              ...(result.invoice !== undefined ? { invoice: result.invoice } : {}),
+            },
+            { status: 200 },
+          );
         }
         if (result.status === 403) {
           return Response.json({ outcome: "forbidden" }, { status: 403 });

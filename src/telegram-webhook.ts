@@ -1241,6 +1241,14 @@ export function createTelegramWebhookHandler({
                   wallet_amount?: number;
                   xtr_amount?: number;
                 };
+                invoice?: {
+                  title?: string;
+                  description?: string;
+                  payload?: string;
+                  provider_token?: string;
+                  currency?: string;
+                  prices?: Array<{ label?: string; amount?: number }>;
+                };
               } | null;
               if (
                 response.ok &&
@@ -1254,6 +1262,22 @@ export function createTelegramWebhookHandler({
                   `سهم پرداخت تلگرام: ${body.split.xtr_amount} ستاره`,
                 ].join("\n");
               } else if (response.ok && body?.outcome === "checkout_committed") {
+                text = "پرداخت ثبت شد.";
+              } else if (
+                response.ok &&
+                body?.outcome === "invoice_issued" &&
+                body.invoice
+              ) {
+                const invoice = body.invoice;
+                await callTelegram(botToken, "sendInvoice", {
+                  chat_id: chatId,
+                  title: invoice.title,
+                  description: invoice.description,
+                  payload: invoice.payload,
+                  provider_token: invoice.provider_token,
+                  currency: invoice.currency,
+                  prices: invoice.prices,
+                });
                 text = "پرداخت ثبت شد.";
               }
             } catch {
