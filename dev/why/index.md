@@ -65,14 +65,14 @@ name: index
 
 ## O
 
-- [Order intake](order-intake.md) — one live draft, expiry and discard cleanup, stale callback and invalid-input/upload prompt recovery, and text-only extra-details attachment rejection
+- [Order intake](order-intake.md) — one live draft, expiry and discard cleanup, stale callback and invalid-input/upload prompt recovery, editing comments accepting text/file/both, and text-only extra-details attachment rejection
 
 ## P
 
 - [Paid outcomes](paid-outcomes.md) — fail-closed pre-checkout eligibility and membership-independent payment event ingestion
 - [Pricing](pricing.md) — seeded catalog terms, flat-price sentinel, independent Degree prices, and offer/Quote locking
 - [Private ingress](private-ingress.md) — workload-credential isolation, per-actor limits, and fail-closed outcomes
-- [Private staging](private-staging.md) — content-validated source download, bounded DOCX checks, post-download recheck, staged-bytes cleanup, and open VPS-staging storage question
+- [Private staging](private-staging.md) — content-validated source download, bounded DOCX checks, post-download recheck, staged-bytes cleanup on discard, expiry and expired-draft replacement, and open VPS-staging storage question
 
 ## Q
 

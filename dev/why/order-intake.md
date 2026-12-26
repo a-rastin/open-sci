@@ -93,3 +93,18 @@ When a current intake answer is rejected with 422 `invalid_answer` (for example 
 **Reason:** the next valid action is still the current step, and the prompt is the only place the Customer sees the option buttons and the explicit skip button; a bare error or rejection text leaves a Customer who sent an attachment with no visible skip action and relies on an older prompt remaining at hand. Re-rendering the authoritative prompt restores both the recovery point and the controls, matching the stale-callback recovery behavior, without advancing or discarding the draft. The requirement that bad input and attachments leave the Customer at the same step is confirmed by the specification and ticket; replacing the generic error text with prompt re-rendering, re-rendering after attachment rejection, and re-rendering after source-file rejection are inferred from the implementation and tests.
 
 **Rejected alternative (inferred):** keep the generic reply and only acknowledge a rejected attachment in text. Rejected because the Customer would lose the visible option and skip controls for the step that is still active, especially after an attachment rejection at the optional extra-details step.
+
+## Editing comments accept text, file, or both in one answer
+
+**Id:** 636028b2-2637-40a9-b7ce-fcb9b91c1c2f
+**Type:** decision
+**Status:** active
+**Evidence:** inferred
+**Source:** dev/user-requirements.md#shop-items; dev/specs/spec-02.md; dev/tickets/spec-02/ticket-06.md; src/private-drf.ts; src/telegram-webhook.ts; tests/tdd/spec-02-ticket-06-test-01.ts; tests/tdd/spec-02-ticket-06-test-02.ts; tests/tdd/spec-02-ticket-06-test-03.ts; tests/tdd/spec-02-ticket-06-test-04.ts; commits 1cb7165, 48e29af, 5e137fb, 4908bee
+**Revisit when:** comments can span multiple messages, or accepted answers stop carrying inline text alongside a staged file
+
+Both editing services use `source_document`, `comments`, `extra_details`, and `price_offer` in order. At `comments`, the Customer may submit non-empty text, a PDF/DOCX upload, or an upload with caption text. The webhook forwards a Telegram document caption as `value` only when the draft is at `comments`; private DRF accepts text-only comments while still rejecting text-only answers at file-only steps, and stores an uploaded comment as `staged_id`, `content_type`, `byte_length`, plus `text` only when the supplied value is non-blank.
+
+**Reason:** ticket-06 requires comments as non-empty text, a PDF/DOCX attachment, or both, and neither a missing comment nor an invalid attachment may satisfy the step. Keeping caption text beside the staged file preserves instructions the Customer attached to their document, while omitting a blank `text` keeps file-only and caption-bearing answers distinguishable. The allowed formats and retention are confirmed by the specification and ticket; the `comments` exemption from the file-only text rejection, caption forwarding, and optional `text` field are inferred from the implementation and tests.
+
+**Rejected alternative (inferred):** accept comments only as a single modality (text or file, not both), or store only the staged file and discard a caption. Rejected because the ticket explicitly permits both together and discarding caption text would lose part of the Customer's comments.
