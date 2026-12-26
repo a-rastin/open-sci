@@ -72,7 +72,7 @@ name: index
 - [Paid outcomes](paid-outcomes.md) — fail-closed pre-checkout eligibility and membership-independent payment event ingestion
 - [Pricing](pricing.md) — seeded catalog terms, flat-price sentinel, independent Degree prices, and offer/Quote locking
 - [Private ingress](private-ingress.md) — workload-credential isolation, per-actor limits, and fail-closed outcomes
-- [Private staging](private-staging.md) — content-validated source download, bounded DOCX checks, post-download recheck, staged-bytes cleanup on discard, expiry and expired-draft replacement, and open VPS-staging storage question
+- [Private staging](private-staging.md) — content-validated source download, bounded DOCX checks, post-download recheck, staged-bytes cleanup on discard, expiry and expired-draft replacement, SAV metadata record validation, and open VPS-staging storage question
 
 ## Q
 

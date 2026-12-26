@@ -59,3 +59,18 @@ Ticket 05 and the system design describe restricted VPS staging with streamed I/
 **Reason:** no source records whether this table is the TypeScript seam's local stand-in for restricted VPS staging, as PGlite stands in for PostgreSQL, or whether production storage is expected to hold staged bytes in the database. The difference is open rather than resolved.
 
 **Rejected alternative:** unknown. Next step: confirm the intended production staging storage and reconcile the system design or implementation.
+
+## SAV study-data validation accepts standard dictionary metadata records
+
+**Id:** 737cc958-3df3-4643-88a1-564d168ac979
+**Type:** decision
+**Status:** active
+**Evidence:** inferred
+**Source:** dev/specs/spec-02.md; dev/tickets/spec-02/ticket-07.md; src/private-drf.ts; tests/tdd/spec-02-ticket-07-test-07.ts; tests/tdd/spec-02-ticket-07-test-09.ts; commits ce1d0fb, 4be760b, 3b4e7e9, 9c05c01
+**Revisit when:** accepted study-data formats change, the SAV contract gains compression/encoding handling beyond the dictionary walk, or a real SAV parser replaces the signature checks
+
+Study-data validation recognizes a SAV file by its `$FL2` header, confirms a valid little- or big-endian layout, positive nominal case size, and compression 0–3, then walks the dictionary records from offset 176 to the type 999 terminator. Type 2 variable records keep their type, label, and missing-value bounds; standard type 7 extension records (such as the subtype 20 UTF-8 character-encoding record) are skipped after checking non-negative size/count and staying within the bytes; standard type 6 document records are skipped after checking a non-negative line count and staying within the bytes. A terminator with no variables or a truncated trailing case block is rejected.
+
+**Reason:** the specification and ticket-07 require CSV/XLSX/SAV study data to be validated from bytes and reject malformed or spoofed files, while real SPSS SAV exports carry standard extension and document metadata records before the dictionary terminator. Skipping those records lets valid SPSS files through, and validating their declared sizes before skipping keeps a truncated or negative-length record from advancing the draft. The format checks, record skipping, and bounds are inferred from the implementation and tests; requiring valid CSV/XLSX/SAV study data and rejecting malformed content are confirmed by the specification and ticket.
+
+**Rejected alternative (inferred):** accept only type 2 variable records and type 999, the previous behavior, or trust the `$FL2` header and accept any remaining records. The first rejects valid SPSS files that include character-encoding or document records; the second would let malformed, truncated, or spoofed payloads pass as study data.
