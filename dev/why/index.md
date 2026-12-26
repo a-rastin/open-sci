@@ -81,6 +81,7 @@ name: index
 
 ## R
 
+- [Referral attribution](referral-attribution.md) — deferred verified-Customer Invitation Link candidates, latest-valid handling, and Deposit-time frozen Order referrer
 - [Refunds](refunds.md) — full-charge original-payer XTR refunds, persisted attempts with ambiguous review, separate redacted refund status, compensation refund requests with mismatch review, and Telegram reconciliation of in-review refunds without resending
 
 ## S
