@@ -1663,6 +1663,20 @@ export function createPrivateDrfHandler({
           } catch {
             result = null;
           }
+          if (response.status === 504 || response.status === 408) {
+            await database.query(
+              "update work_items set status = 'review' where id = $1 and status = 'in_progress' returning id",
+              [body.work_id],
+            );
+            await database.query(
+              "update delivery_attempts set status = 'review' where id = $1 and status = 'in_flight' returning id",
+              [attemptId],
+            );
+            return Response.json(
+              { outcome: "delivery_review" },
+              { status: 503 },
+            );
+          }
           if (!response.ok || !result?.ok) {
             await database.query(
               "update work_items set status = 'failed' where id = $1 and status = 'in_progress' returning id",
