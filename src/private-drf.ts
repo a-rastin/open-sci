@@ -397,6 +397,21 @@ const isValidSav = (bytes: Uint8Array): boolean => {
     if (recordType === 999) {
       return variables > 0 && offset + 8 <= bytes.byteLength;
     }
+    if (recordType === 7) {
+      if (offset + 16 > bytes.byteLength) {
+        return false;
+      }
+      const size = view.getInt32(offset + 8, littleEndian);
+      const count = view.getInt32(offset + 12, littleEndian);
+      if (size < 0 || count < 0) {
+        return false;
+      }
+      offset += 16 + size * count;
+      if (offset > bytes.byteLength) {
+        return false;
+      }
+      continue;
+    }
     if (recordType !== 2 || offset + 32 > bytes.byteLength) {
       return false;
     }
