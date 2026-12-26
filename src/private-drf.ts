@@ -412,6 +412,20 @@ const isValidSav = (bytes: Uint8Array): boolean => {
       }
       continue;
     }
+    if (recordType === 6) {
+      if (offset + 8 > bytes.byteLength) {
+        return false;
+      }
+      const lineCount = view.getInt32(offset + 4, littleEndian);
+      if (lineCount < 0) {
+        return false;
+      }
+      offset += 8 + lineCount * 80;
+      if (offset > bytes.byteLength) {
+        return false;
+      }
+      continue;
+    }
     if (recordType !== 2 || offset + 32 > bytes.byteLength) {
       return false;
     }
