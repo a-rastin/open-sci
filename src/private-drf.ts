@@ -20,6 +20,7 @@ type PrivateDrfHandlerOptions = {
   now?: () => Date;
   enqueueWork?: (workId: string) => void | Promise<void>;
   botToken?: string;
+  archiveChatId?: number;
   redeemGiftCode?: (
     request: GiftCodeRedemptionRequest,
   ) => Promise<GiftCodeRedemptionResult>;
@@ -49,6 +50,7 @@ type VerifyContactBody = {
   kind?: unknown;
   charge_id?: unknown;
   archive_ref?: unknown;
+  work_id?: unknown;
   service?: unknown;
   draft_id?: unknown;
   version?: unknown;
@@ -1002,6 +1004,7 @@ export function createPrivateDrfHandler({
   now = () => new Date(),
   enqueueWork,
   botToken,
+  archiveChatId,
   redeemGiftCode,
   topUpLimits,
 }: PrivateDrfHandlerOptions) {
@@ -1179,7 +1182,8 @@ export function createPrivateDrfHandler({
         url.pathname !== "/private/v1/orders/history" &&
         url.pathname !== "/private/v1/wallet" &&
         url.pathname !== "/private/v1/referrals" &&
-        url.pathname !== "/private/v1/work/sweep")
+        url.pathname !== "/private/v1/work/sweep" &&
+        url.pathname !== "/private/v1/work/process")
     ) {
       return new Response(null, { status: 404 });
     }
@@ -1219,7 +1223,7 @@ export function createPrivateDrfHandler({
             draft_id: string;
             customer_id: string;
           }>(
-            "select s.id, s.draft_id, s.customer_id from staged_files s left join order_drafts d on d.id = s.draft_id where d.id is null or (coalesce(d.answers->'source_document'->>'staged_id', '') <> s.id and coalesce(d.answers->'comments'->>'staged_id', '') <> s.id and coalesce(d.answers->'proposal'->>'staged_id', '') <> s.id and coalesce(d.answers->'findings_chapter_file'->>'staged_id', '') <> s.id and coalesce(d.answers->'study_data_file'->>'staged_id', '') <> s.id)",
+            "select s.id, s.draft_id, s.customer_id from staged_files s left join order_drafts d on d.id = s.draft_id where (d.id is null and not exists (select 1 from orders o where o.draft_id = s.draft_id)) or (d.id is not null and coalesce(d.answers->'source_document'->>'staged_id', '') <> s.id and coalesce(d.answers->'comments'->>'staged_id', '') <> s.id and coalesce(d.answers->'proposal'->>'staged_id', '') <> s.id and coalesce(d.answers->'findings_chapter_file'->>'staged_id', '') <> s.id and coalesce(d.answers->'study_data_file'->>'staged_id', '') <> s.id)",
           );
           for (const row of orphans.rows) {
             const workId = randomUUID();
@@ -1250,6 +1254,124 @@ export function createPrivateDrfHandler({
         );
       } catch {
         return Response.json({ outcome: "dependency_unavailable" }, { status: 503 });
+      }
+    }
+
+    if (url.pathname === "/private/v1/work/process") {
+      let body: VerifyContactBody;
+      try {
+        body = (await request.json()) as VerifyContactBody;
+      } catch {
+        return Response.json({ outcome: "invalid_request" }, { status: 422 });
+      }
+      if (
+        body.action !== "process-work" ||
+        typeof body.work_id !== "string" ||
+        body.work_id.length === 0
+      ) {
+        return Response.json({ outcome: "invalid_request" }, { status: 422 });
+      }
+      try {
+        await ensureSchema();
+        const workRows = await database.query<{
+          id: string;
+          kind: string;
+          draft_id: string | null;
+          status: string;
+        }>(
+          "select id, kind, draft_id, status from work_items where id = $1",
+          [body.work_id],
+        );
+        const work = workRows.rows[0];
+        if (!work) {
+          return Response.json({ outcome: "not_found" }, { status: 404 });
+        }
+        if (work.status !== "pending") {
+          return Response.json({ outcome: "already_processed" }, { status: 200 });
+        }
+        if (work.kind !== "order_archive") {
+          return Response.json({ outcome: "unsupported_work" }, { status: 422 });
+        }
+        if (!botToken || typeof archiveChatId !== "number") {
+          return Response.json(
+            { outcome: "dependency_unavailable" },
+            { status: 503 },
+          );
+        }
+        const stagedRows = await database.query<{
+          id: string;
+          content_type: string;
+          bytes: Uint8Array;
+        }>(
+          "select id, content_type, bytes from staged_files where draft_id = $1 order by created_at, id",
+          [work.draft_id],
+        );
+        const extensionByType: Record<string, string> = {
+          "application/pdf": "pdf",
+          [DOCX_MIME]: "docx",
+          [XLSX_MIME]: "xlsx",
+          [SAV_MIME]: "sav",
+          "text/csv": "csv",
+        };
+        for (const staged of stagedRows.rows) {
+          const form = new FormData();
+          form.append("chat_id", String(archiveChatId));
+          form.append(
+            "document",
+            new Blob([new Uint8Array(staged.bytes)], {
+              type: staged.content_type,
+            }),
+            `${staged.id}.${extensionByType[staged.content_type] ?? "bin"}`,
+          );
+          let response: Response;
+          try {
+            response = await fetch(
+              `https://api.telegram.org/bot${botToken}/sendDocument`,
+              { method: "POST", body: form },
+            );
+          } catch {
+            return Response.json(
+              { outcome: "dependency_unavailable" },
+              { status: 503 },
+            );
+          }
+          let result: { ok?: boolean } | null = null;
+          try {
+            result = (await response.json()) as { ok?: boolean };
+          } catch {
+            result = null;
+          }
+          if (!response.ok || !result?.ok) {
+            return Response.json(
+              { outcome: "dependency_unavailable" },
+              { status: 503 },
+            );
+          }
+        }
+        const completed = await database.transaction(async (tx) => {
+          const updated = await tx.query<{ id: string }>(
+            "update work_items set status = 'completed' where id = $1 and status = 'pending' returning id",
+            [body.work_id],
+          );
+          if (updated.rows.length === 0) {
+            return false;
+          }
+          if (work.draft_id) {
+            await tx.query("delete from staged_files where draft_id = $1", [
+              work.draft_id,
+            ]);
+          }
+          return true;
+        });
+        return Response.json(
+          { outcome: completed ? "archive_registered" : "already_processed" },
+          { status: 200 },
+        );
+      } catch {
+        return Response.json(
+          { outcome: "dependency_unavailable" },
+          { status: 503 },
+        );
       }
     }
 
