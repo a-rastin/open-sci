@@ -919,6 +919,48 @@ export function createPrivateDrfHandler({
   const sameRequest = (stored: StoredIdempotencyRow, hash: string) =>
     stored.request_hash === hash;
 
+  const redeemGiftCodeInTransaction = async (
+    tx: Tx,
+    customerId: string,
+    code: string,
+  ): Promise<GiftCodeRedemptionResult> => {
+    const gift = await tx.query<{
+      amount: number | string;
+      expires_at: Date | string | null;
+      redeemed_at: Date | string | null;
+    }>(
+      "select amount, expires_at, redeemed_at from gift_codes where code = $1 for update",
+      [code],
+    );
+    const row = gift.rows[0];
+    if (!row || row.redeemed_at !== null) {
+      return { outcome: "rejected" };
+    }
+    if (
+      row.expires_at !== null &&
+      now().getTime() >= new Date(row.expires_at).getTime()
+    ) {
+      return { outcome: "rejected" };
+    }
+    const amount = Number(row.amount);
+    if (!Number.isSafeInteger(amount) || amount <= 0) {
+      return { outcome: "rejected" };
+    }
+    await tx.query(
+      "select id from customers where id = $1 for update",
+      [customerId],
+    );
+    await tx.query(
+      "update gift_codes set redeemed_by = $2, redeemed_at = $3 where code = $1 and redeemed_at is null",
+      [code, customerId, now()],
+    );
+    await tx.query(
+      "insert into wallet_grants (id, customer_id, source, amount, created_at) values ($1, $2, 'gift_code', $3, $4)",
+      [randomUUID(), customerId, amount, now()],
+    );
+    return { outcome: "redeemed", creditedStars: amount };
+  };
+
   const storedResult = (stored: StoredIdempotencyRow): MutationResult => ({
     status: stored.status ?? 409,
     outcome: stored.outcome ?? "conflict",
@@ -1205,45 +1247,22 @@ export function createPrivateDrfHandler({
                 );
                 return { outcome: "gift_code_rejected" as const };
               };
-              const gift = await tx.query<{
-                amount: number | string;
-                expires_at: Date | string | null;
-                redeemed_at: Date | string | null;
-              }>(
-                "select amount, expires_at, redeemed_at from gift_codes where code = $1 for update",
-                [code],
+              const gift = await redeemGiftCodeInTransaction(
+                tx,
+                customerId,
+                code,
               );
-              const row = gift.rows[0];
-              if (!row || row.redeemed_at !== null) {
+              if (gift.outcome !== "redeemed") {
                 return reject();
               }
-              if (
-                row.expires_at !== null &&
-                now().getTime() >= new Date(row.expires_at).getTime()
-              ) {
-                return reject();
-              }
-              const amount = Number(row.amount);
-              if (!Number.isSafeInteger(amount) || amount <= 0) {
-                return reject();
-              }
-              await tx.query(
-                "select id from customers where id = $1 for update",
-                [customerId],
-              );
-              await tx.query(
-                "update gift_codes set redeemed_by = $2, redeemed_at = $3 where code = $1 and redeemed_at is null",
-                [code, customerId, now()],
-              );
-              await tx.query(
-                "insert into wallet_grants (id, customer_id, source, amount, created_at) values ($1, $2, 'gift_code', $3, $4)",
-                [randomUUID(), customerId, amount, now()],
-              );
               await tx.query(
                 "update idempotency_keys set status = $2, outcome = $3, customer_id = $4 where idempotency_key = $1",
                 [idempotencyKey, 200, "gift_code_redeemed", customerId],
               );
-              return { outcome: "gift_code_redeemed", creditedStars: amount };
+              return {
+                outcome: "gift_code_redeemed",
+                creditedStars: gift.creditedStars,
+              };
             },
           );
           if (redemption.outcome === "gift_code_rejected") {
@@ -1935,12 +1954,13 @@ export function createPrivateDrfHandler({
                 }
                 storedAnswer = check.stored;
                 if (field === "gift_code" && !skip) {
+                  const code = (value ?? "").trim();
                   const redemption = redeemGiftCode
                     ? await redeemGiftCode({
                         actorTelegramId: actorId,
-                        code: (value ?? "").trim(),
+                        code,
                       })
-                    : { outcome: "rejected" as const };
+                    : await redeemGiftCodeInTransaction(tx, customerId, code);
                   if (redemption.outcome !== "redeemed") {
                     await tx.query(
                       "update idempotency_keys set status = $2, outcome = $3, customer_id = $4, draft_id = $5 where idempotency_key = $1",
