@@ -923,19 +923,22 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
       return new Response(null, { status: 422 });
     }
 
-    type PendingRefund = {
-      requestId: string;
-      attemptId: string;
-      chargeId: string;
-      payerTelegramId: number;
-    };
+    type PendingRefund =
+      | { kind: "wallet"; requestId: string }
+      | {
+          kind: "xtr";
+          requestId: string;
+          attemptId: string;
+          chargeId: string;
+          payerTelegramId: number;
+        };
 
     let pending: PendingRefund | number;
     try {
       await ensureRefundSchema();
       pending = await database!.transaction(async (tx): Promise<PendingRefund | number> => {
-        const orderRows = await tx.query<{ status: string; version: number }>(
-          "select status, version from orders where id = $1 for update",
+        const orderRows = await tx.query<{ status: string; version: number; customer_id: string }>(
+          "select status, version, customer_id from orders where id = $1 for update",
           [orderId],
         );
         if (orderRows.rows.length === 0) {
@@ -968,20 +971,51 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
           [orderId],
         );
         const charge = chargeRows.rows[0];
-        if (!charge) {
-          return 409;
+        if (charge) {
+          const existingAttempt = await tx.query(
+            "select 1 from refund_attempts where telegram_charge_id = $1 limit 1",
+            [charge.telegram_charge_id],
+          );
+          if (existingAttempt.rows.length > 0) {
+            return 409;
+          }
         }
-        const existingAttempt = await tx.query(
-          "select 1 from refund_attempts where telegram_charge_id = $1 limit 1",
-          [charge.telegram_charge_id],
+        const spends = await tx.query<{
+          id: string;
+          grant_id: string;
+          source: string;
+          amount: number | string;
+        }>(
+          `select ws.id, ws.grant_id, wg.source, ws.amount
+           from wallet_spends ws
+           join wallet_grants wg on wg.id = ws.grant_id
+           where ws.order_id = $1 and ws.customer_id = $2
+           order by case when wg.source in ('gift_code', 'referral_reward') then 0 else 1 end desc, wg.created_at desc, wg.id desc
+           for update of ws`,
+          [orderId, order.customer_id],
         );
-        if (existingAttempt.rows.length > 0) {
+        const refundedRows = await tx.query<{ spend_id: string; amount: number | string }>(
+          "select spend_id, coalesce(sum(amount), 0) as amount from wallet_refund_allocations where order_id = $1 group by spend_id",
+          [orderId],
+        );
+        const refundedBySpend = new Map(
+          refundedRows.rows.map((row) => [row.spend_id, Number(row.amount)]),
+        );
+        const remaining = spends.rows.map((row) => ({
+          ...row,
+          remaining: Number(row.amount) - (refundedBySpend.get(row.id) ?? 0),
+        }));
+        const totalRemaining = remaining.reduce(
+          (sum, row) => sum + Math.max(0, row.remaining),
+          0,
+        );
+        if (!charge && totalRemaining === 0) {
           return 409;
         }
         const requestId = randomUUID();
-        const attemptId = randomUUID();
-        const payerTelegramId = Number(charge.payer_telegram_id);
-        const amount = Number(charge.amount);
+        const attemptId = charge ? randomUUID() : null;
+        const payerTelegramId = charge ? Number(charge.payer_telegram_id) : 0;
+        const amount = charge ? Number(charge.amount) : 0;
         const updated = await tx.query(
           "update orders set status = 'rejected', version = version + 1 where id = $1 and status = 'awaiting_manager_acceptance' and version = $2 returning id",
           [orderId, expectedVersion],
@@ -990,29 +1024,63 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
           throw new Error("Order changed during rejection");
         }
         await tx.query(
-          "insert into refund_requests (id, order_id, status) values ($1, $2, 'requested')",
-          [requestId, orderId],
+          "insert into refund_requests (id, order_id, status) values ($1, $2, $3)",
+          [requestId, orderId, charge ? "requested" : "confirmed"],
         );
-        await tx.query(
-          "insert into refund_attempts (id, refund_request_id, telegram_charge_id, payer_telegram_id, amount, status) values ($1, $2, $3, $4, $5, 'pending')",
-          [attemptId, requestId, charge.telegram_charge_id, payerTelegramId, amount],
-        );
+        if (charge && attemptId) {
+          await tx.query(
+            "insert into refund_attempts (id, refund_request_id, telegram_charge_id, payer_telegram_id, amount, status) values ($1, $2, $3, $4, $5, 'pending')",
+            [attemptId, requestId, charge.telegram_charge_id, payerTelegramId, amount],
+          );
+        }
+        let need = totalRemaining;
+        for (const row of remaining) {
+          if (need <= 0) {
+            break;
+          }
+          const take = Math.min(Math.max(0, row.remaining), need);
+          if (take <= 0) {
+            continue;
+          }
+          const grantId = randomUUID();
+          await tx.query(
+            "insert into wallet_grants (id, customer_id, source, amount, created_at) values ($1, $2, $3, $4, $5)",
+            [grantId, order.customer_id, row.source, take, now()],
+          );
+          await tx.query(
+            "insert into wallet_refund_allocations (id, refund_request_id, order_id, spend_id, grant_id, amount, created_at) values ($1, $2, $3, $4, $5, $6, $7)",
+            [randomUUID(), requestId, orderId, row.id, grantId, take, now()],
+          );
+          need -= take;
+        }
         await tx.query(
           "insert into audit_entries (manager, role, target, reason, created_at) values ($1, $2, $3, $4, $5)",
           [manager.name, "refund", orderId, `order_rejected: ${reason}`, now()],
         );
-        return {
-          requestId,
-          attemptId,
-          chargeId: charge.telegram_charge_id,
-          payerTelegramId,
-        };
+        return charge && attemptId
+          ? {
+              kind: "xtr",
+              requestId,
+              attemptId,
+              chargeId: charge.telegram_charge_id,
+              payerTelegramId,
+            }
+          : { kind: "wallet", requestId };
       });
     } catch {
       return new Response(null, { status: 503 });
     }
     if (typeof pending === "number") {
       return new Response(null, { status: pending });
+    }
+    if (pending.kind === "wallet") {
+      return Response.json(
+        {
+          outcome: "order_rejected",
+          refund_request: { id: pending.requestId, status: "confirmed" },
+        },
+        { status: 200 },
+      );
     }
 
     let telegramResult: unknown;
