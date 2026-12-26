@@ -1192,32 +1192,39 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
       return new Response(null, { status: 503 });
     }
 
-    let transactions: unknown[];
-    try {
-      const response = await fetch(
-        `https://api.telegram.org/bot${botToken}/getStarTransactions`,
-        { method: "GET" },
-      );
-      const payload = (await response.json()) as {
-        ok?: unknown;
-        result?: { transactions?: unknown };
-      };
-      if (
-        !response.ok ||
-        payload?.ok !== true ||
-        !Array.isArray(payload.result?.transactions)
-      ) {
+    const pageLimit = 100;
+    const transactions: unknown[] = [];
+    for (let offset = 0; ; offset += pageLimit) {
+      try {
+        const response = await fetch(
+          `https://api.telegram.org/bot${botToken}/getStarTransactions?offset=${offset}&limit=${pageLimit}`,
+          { method: "GET" },
+        );
+        const payload = (await response.json()) as {
+          ok?: unknown;
+          result?: { transactions?: unknown };
+        };
+        if (
+          !response.ok ||
+          payload?.ok !== true ||
+          !Array.isArray(payload.result?.transactions)
+        ) {
+          return Response.json(
+            { outcome: "reconciliation_unavailable" },
+            { status: 502 },
+          );
+        }
+        const page = payload.result.transactions;
+        transactions.push(...page);
+        if (page.length < pageLimit) {
+          break;
+        }
+      } catch {
         return Response.json(
           { outcome: "reconciliation_unavailable" },
           { status: 502 },
         );
       }
-      transactions = payload.result.transactions;
-    } catch {
-      return Response.json(
-        { outcome: "reconciliation_unavailable" },
-        { status: 502 },
-      );
     }
 
     const privateHandler = createPrivateDrfHandler({
