@@ -1423,11 +1423,27 @@ export function createPrivateDrfHandler({
             );
           }
           const orderRows = await database.query<{
+            status: string;
             package_name: string | null;
           }>(
-            "select d.package_name from orders o left join deliverables d on d.order_id = o.id and d.version = o.selected_deliverable_version where o.id = $1",
+            "select o.status, d.package_name from orders o left join deliverables d on d.order_id = o.id and d.version = o.selected_deliverable_version where o.id = $1",
             [work.order_id],
           );
+          const orderStatus = orderRows.rows[0]?.status;
+          if (
+            orderStatus &&
+            orderStatus !== "awaiting_final_payment" &&
+            orderStatus !== "awaiting_delivery"
+          ) {
+            await database.query(
+              "update work_items set status = 'failed' where id = $1 and status = 'pending'",
+              [body.work_id],
+            );
+            return Response.json(
+              { outcome: "notification_blocked" },
+              { status: 409 },
+            );
+          }
           const packageName = orderRows.rows[0]?.package_name;
           const notice =
             packageName === "paper.zip"
