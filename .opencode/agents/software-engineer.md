@@ -1,6 +1,13 @@
 ---
 description: This agent works as a software engineer.
 mode: all
+permission:
+  bash:
+    "*": allow
+    "npm test*": deny
+    "npm t": deny
+    "npm t *": deny
+    "npm run test*": deny
 ---
 
 # Capabilities
