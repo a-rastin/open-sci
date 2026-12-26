@@ -112,22 +112,32 @@ export function createTelegramWebhookHandler({
       const kind = message.successful_payment
         ? "successful_payment"
         : "refunded_payment";
-      await fetch(`${privateDrfBaseUrl}/private/v1/payments/events`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${workloadCredential}`,
-          "Idempotency-Key": `${update.update_id}:${kind}`,
-        },
-        body: JSON.stringify({
-          update_id: update.update_id,
-          action: "ingest-payment-event",
-          kind,
-          actor: { telegram_id: message.from.id },
-          chat: { id: message.chat.id, type: message.chat.type },
-          payment,
-        }),
-      });
+      try {
+        const ingestion = await fetch(
+          `${privateDrfBaseUrl}/private/v1/payments/events`,
+          {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: `Bearer ${workloadCredential}`,
+              "Idempotency-Key": `${update.update_id}:${kind}`,
+            },
+            body: JSON.stringify({
+              update_id: update.update_id,
+              action: "ingest-payment-event",
+              kind,
+              actor: { telegram_id: message.from.id },
+              chat: { id: message.chat.id, type: message.chat.type },
+              payment,
+            }),
+          },
+        );
+        if (!ingestion.ok) {
+          return new Response(null, { status: 503 });
+        }
+      } catch {
+        return new Response(null, { status: 503 });
+      }
       return new Response(null, { status: 200 });
     }
 
