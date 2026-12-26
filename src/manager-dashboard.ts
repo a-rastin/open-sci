@@ -3206,29 +3206,49 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
           return 409;
         }
 
-        const chargeRows = selectedChargeIds.length > 0
+        const paymentRows = selectedChargeIds.length > 0
           ? await tx.query<{
               telegram_charge_id: string;
               payer_telegram_id: number | string;
-              amount: number | string;
             }>(
-              `select pe.telegram_charge_id, pe.payer_telegram_id,
-                      coalesce(sa.amount, ip.amount) as amount
-               from payment_events pe
-               join orders o on o.id = pe.order_id
-               join installment_payments ip on ip.order_id = o.id
-                 and ip.kind = 'deposit' and ip.status = 'settled'
-               left join settlement_attempts sa on sa.draft_id = o.draft_id
-                 and sa.subject = 'deposit:' || o.draft_id
-                 and sa.payer_telegram_id = pe.payer_telegram_id
-                 and sa.status = 'settled'
-               where pe.order_id = $1 and pe.kind = 'successful_payment'
-                 and pe.outcome = 'settled'
-                 and pe.telegram_charge_id = any($2::text[])
-               order by pe.created_at`,
-              [orderId, selectedChargeIds],
+              `select telegram_charge_id, payer_telegram_id
+               from payment_events
+               where order_id = $1 and kind = 'successful_payment' and outcome = 'settled'
+               order by created_at, telegram_charge_id`,
+              [orderId],
             )
           : { rows: [] };
+        const settledAttemptRows = selectedChargeIds.length > 0
+          ? await tx.query<{ amount: number | string }>(
+              `select amount
+               from settlement_attempts
+               where customer_id = $1 and status = 'settled'
+                 and (subject = $2 or subject = $3)
+               order by created_at, id`,
+              [order.customer_id, `deposit:${order.draft_id}`, `final_payment:${orderId}`],
+            )
+          : { rows: [] };
+        const amountByCharge = new Map<string, number>();
+        paymentRows.rows.forEach((row, index) => {
+          const attempt = settledAttemptRows.rows[index];
+          if (attempt) {
+            amountByCharge.set(row.telegram_charge_id, Number(attempt.amount));
+          }
+        });
+        const selectedSet = new Set(selectedChargeIds);
+        const chargeRows = {
+          rows: paymentRows.rows
+            .filter(
+              (row) =>
+                selectedSet.has(row.telegram_charge_id) &&
+                amountByCharge.has(row.telegram_charge_id),
+            )
+            .map((row) => ({
+              telegram_charge_id: row.telegram_charge_id,
+              payer_telegram_id: row.payer_telegram_id,
+              amount: amountByCharge.get(row.telegram_charge_id) as number,
+            })),
+        };
         if (chargeRows.rows.length !== selectedChargeIds.length) {
           return 422;
         }
