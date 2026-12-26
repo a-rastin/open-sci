@@ -1875,6 +1875,14 @@ export function createPrivateDrfHandler({
             ]);
             return { status: 409, outcome: "conflict" };
           }
+          const replaced = await tx.query<{ id: string }>(
+            "select id from order_drafts where customer_id = $1",
+            [customerId],
+          );
+          for (const row of replaced.rows) {
+            await recordDraftCleanup(tx, row.id, customerId);
+            await tx.query("delete from staged_files where draft_id = $1", [row.id]);
+          }
           await tx.query("delete from order_drafts where customer_id = $1", [customerId]);
           const expiresAt = new Date(startedAt.getTime() + 60 * 60 * 1000);
           const initialStep = SERVICE_STEPS[body.service]?.[0] ?? "university";
