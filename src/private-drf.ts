@@ -846,6 +846,31 @@ const SCHEMA = `
     created_at timestamptz not null default now()
   );
   create unique index if not exists pre_checkout_decisions_approved_attempt on pre_checkout_decisions(attempt_id) where approved = true;
+  create table if not exists orders (
+    id text primary key,
+    customer_id text not null references customers(id),
+    draft_id text not null,
+    service text not null,
+    status text not null,
+    quote jsonb not null,
+    created_at timestamptz not null default now()
+  );
+  create table if not exists installment_payments (
+    id text primary key,
+    order_id text not null references orders(id),
+    kind text not null,
+    status text not null,
+    amount integer not null,
+    created_at timestamptz not null default now()
+  );
+  create table if not exists payment_events (
+    telegram_charge_id text primary key,
+    kind text not null,
+    outcome text not null,
+    order_id text,
+    payer_telegram_id bigint not null,
+    created_at timestamptz not null default now()
+  );
 `;
 
 const conflictResult: MutationResult = {
@@ -985,6 +1010,7 @@ export function createPrivateDrfHandler({
         url.pathname !== "/private/v1/customer-identity/resolve-destination" &&
         url.pathname !== "/private/v1/customer-identity/pre-checkout-eligibility" &&
         url.pathname !== "/private/v1/payments/start-settlement" &&
+        url.pathname !== "/private/v1/payments/events" &&
         url.pathname !== "/private/v1/wallet" &&
         url.pathname !== "/private/v1/work/sweep")
     ) {
@@ -2555,6 +2581,243 @@ export function createPrivateDrfHandler({
         }
         if (result.outcome === "invalid_quote") {
           return Response.json({ outcome: "invalid_quote" }, { status: 422 });
+        }
+        return Response.json({ outcome: "conflict" }, { status: 409 });
+      } catch {
+        return Response.json({ outcome: "dependency_unavailable" }, { status: 503 });
+      }
+    }
+
+    if (url.pathname === "/private/v1/payments/events") {
+      let body: VerifyContactBody & { payment?: Record<string, unknown> };
+      try {
+        body = (await request.json()) as VerifyContactBody & {
+          payment?: Record<string, unknown>;
+        };
+      } catch {
+        return Response.json({ outcome: "invalid_request" }, { status: 422 });
+      }
+      const actorId = body.actor?.telegram_id;
+      const kind = body.kind;
+      const payment = body.payment;
+      const chargeId = payment?.telegram_payment_charge_id;
+      const payload = payment?.invoice_payload;
+      const currency = payment?.currency;
+      const totalAmount = payment?.total_amount;
+      if (
+        body.action !== "ingest-payment-event" ||
+        (kind !== "successful_payment" && kind !== "refunded_payment") ||
+        typeof body.update_id !== "number" ||
+        !Number.isSafeInteger(body.update_id) ||
+        typeof actorId !== "number" ||
+        !Number.isSafeInteger(actorId) ||
+        body.chat?.type !== "private" ||
+        !payment ||
+        typeof payment !== "object" ||
+        typeof chargeId !== "string" ||
+        chargeId.length === 0 ||
+        typeof payload !== "string" ||
+        payload.length === 0 ||
+        currency !== "XTR" ||
+        typeof totalAmount !== "number" ||
+        !Number.isSafeInteger(totalAmount) ||
+        totalAmount <= 0
+      ) {
+        return Response.json({ outcome: "invalid_request" }, { status: 422 });
+      }
+      const idempotencyKey = request.headers.get("idempotency-key");
+      if (idempotencyKey !== `${body.update_id}:${kind}`) {
+        return Response.json({ outcome: "invalid_idempotency_key" }, { status: 422 });
+      }
+      type OrderView = {
+        id: string;
+        status: string;
+        quote: unknown;
+        installments: Array<{
+          id: string;
+          kind: string;
+          status: string;
+          amount: number;
+        }>;
+      };
+      type PaymentEventResult = {
+        status: number;
+        outcome: string;
+        order?: OrderView;
+      };
+      const loadOrder = async (
+        tx: Tx,
+        orderId: string,
+      ): Promise<OrderView | undefined> => {
+        const orderRows = await tx.query<{
+          id: string;
+          status: string;
+          quote: unknown;
+        }>("select id, status, quote from orders where id = $1", [orderId]);
+        if (orderRows.rows.length === 0) {
+          return undefined;
+        }
+        const installments = await tx.query<{
+          id: string;
+          kind: string;
+          status: string;
+          amount: number | string;
+        }>(
+          "select id, kind, status, amount from installment_payments where order_id = $1 order by created_at, id",
+          [orderId],
+        );
+        return {
+          id: orderRows.rows[0].id,
+          status: orderRows.rows[0].status,
+          quote: parseJsonValue(orderRows.rows[0].quote),
+          installments: installments.rows.map((row) => ({
+            id: row.id,
+            kind: row.kind,
+            status: row.status,
+            amount: Number(row.amount),
+          })),
+        };
+      };
+      try {
+        await ensureSchema();
+        const result = await database.transaction(
+          async (tx): Promise<PaymentEventResult> => {
+            const recorded = await tx.query(
+              "insert into payment_events (telegram_charge_id, kind, outcome, payer_telegram_id) values ($1, $2, 'recorded', $3) on conflict (telegram_charge_id) do nothing returning telegram_charge_id",
+              [chargeId, kind, actorId],
+            );
+            if (recorded.rows.length === 0) {
+              const existing = await tx.query<{
+                outcome: string;
+                order_id: string | null;
+              }>(
+                "select outcome, order_id from payment_events where telegram_charge_id = $1",
+                [chargeId],
+              );
+              const event = existing.rows[0];
+              if (!event) {
+                return { status: 409, outcome: "conflict" };
+              }
+              const order = event.order_id
+                ? await loadOrder(tx, event.order_id)
+                : undefined;
+              return { status: 200, outcome: event.outcome, order };
+            }
+            if (kind !== "successful_payment") {
+              await tx.query(
+                "update payment_events set outcome = 'refund_recorded' where telegram_charge_id = $1",
+                [chargeId],
+              );
+              return { status: 200, outcome: "refund_recorded" };
+            }
+            const attempts = await tx.query<{
+              id: string;
+              customer_id: string;
+              draft_id: string;
+              subject: string;
+              payer_telegram_id: number | string;
+              funding: string;
+              amount: number | string;
+              status: string;
+            }>(
+              "select id, customer_id, draft_id, subject, payer_telegram_id, funding, amount, status from settlement_attempts where payload_token = $1 for update",
+              [payload],
+            );
+            const attempt = attempts.rows[0];
+            const markInapplicable = async () => {
+              await tx.query(
+                "update payment_events set outcome = 'not_applicable' where telegram_charge_id = $1",
+                [chargeId],
+              );
+              return { status: 200, outcome: "not_applicable" };
+            };
+            if (
+              !attempt ||
+              attempt.status !== "active" ||
+              attempt.funding !== "xtr" ||
+              Number(attempt.payer_telegram_id) !== actorId ||
+              Number(attempt.amount) !== totalAmount ||
+              attempt.subject !== `deposit:${attempt.draft_id}`
+            ) {
+              return markInapplicable();
+            }
+            const drafts = await tx.query<OrderDraftRow>(
+              "select id, customer_id, service, version, step, started_at, expires_at, answers, offer, quote from order_drafts where id = $1 for update",
+              [attempt.draft_id],
+            );
+            const draft = drafts.rows[0];
+            if (
+              !draft ||
+              draft.customer_id !== attempt.customer_id ||
+              now().getTime() >= new Date(draft.expires_at).getTime()
+            ) {
+              return markInapplicable();
+            }
+            const quote = parseJsonValue(draft.quote) as {
+              deposit_amount?: unknown;
+              final_payment_amount?: unknown;
+            } | null;
+            if (
+              !quote ||
+              typeof quote !== "object" ||
+              typeof quote.deposit_amount !== "number" ||
+              quote.deposit_amount !== totalAmount ||
+              typeof quote.final_payment_amount !== "number" ||
+              !Number.isSafeInteger(quote.final_payment_amount) ||
+              quote.final_payment_amount < 0
+            ) {
+              return markInapplicable();
+            }
+            const orderId = randomUUID();
+            await tx.query(
+              "insert into orders (id, customer_id, draft_id, service, status, quote, created_at) values ($1, $2, $3, $4, 'awaiting_manager_acceptance', $5::jsonb, $6)",
+              [
+                orderId,
+                attempt.customer_id,
+                attempt.draft_id,
+                draft.service,
+                JSON.stringify(quote),
+                now(),
+              ],
+            );
+            await tx.query(
+              "insert into installment_payments (id, order_id, kind, status, amount, created_at) values ($1, $2, 'deposit', 'settled', $3, $4)",
+              [randomUUID(), orderId, quote.deposit_amount, now()],
+            );
+            await tx.query(
+              "insert into installment_payments (id, order_id, kind, status, amount, created_at) values ($1, $2, 'final_payment', 'outstanding', $3, $4)",
+              [randomUUID(), orderId, quote.final_payment_amount, now()],
+            );
+            await tx.query(
+              "update settlement_attempts set status = 'settled' where id = $1",
+              [attempt.id],
+            );
+            await tx.query(
+              "insert into work_items (id, kind, draft_id, customer_id) values ($1, 'order_archive', $2, $3)",
+              [randomUUID(), attempt.draft_id, attempt.customer_id],
+            );
+            await tx.query("delete from order_drafts where id = $1", [
+              attempt.draft_id,
+            ]);
+            await tx.query(
+              "update payment_events set outcome = 'settled', order_id = $2 where telegram_charge_id = $1",
+              [chargeId, orderId],
+            );
+            return {
+              status: 200,
+              outcome: "settled",
+              order: await loadOrder(tx, orderId),
+            };
+          },
+        );
+        if (result.outcome === "settled") {
+          return Response.json(
+            { outcome: "settled", order: result.order },
+            { status: 200 },
+          );
+        }
+        if (result.outcome === "not_applicable" || result.outcome === "refund_recorded") {
+          return Response.json({ outcome: result.outcome }, { status: 200 });
         }
         return Response.json({ outcome: "conflict" }, { status: 409 });
       } catch {
