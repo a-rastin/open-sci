@@ -553,7 +553,7 @@ const validateAnswer = (
   if (trimmed.length === 0) {
     return { valid: false, stored: null };
   }
-  if (FILE_ANSWER_STEPS.has(step)) {
+  if (FILE_ANSWER_STEPS.has(step) && step !== "comments") {
     return { valid: false, stored: null };
   }
   if (step === "findings_chapter" || step === "study_data_available") {
