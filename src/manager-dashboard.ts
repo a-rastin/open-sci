@@ -3171,6 +3171,16 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
           .filter((value) => value.length > 0),
       ),
     ];
+    const rawWalletRefund = String(form.get("refund_wallet_amount") ?? "").trim();
+    const walletRefundAmount =
+      rawWalletRefund === ""
+        ? 0
+        : /^\d+$/.test(rawWalletRefund)
+          ? Number(rawWalletRefund)
+          : Number.NaN;
+    if (!Number.isSafeInteger(walletRefundAmount) || walletRefundAmount < 0) {
+      return new Response(null, { status: 422 });
+    }
 
     type PendingCancellationRefund = {
       requestId: string;
@@ -3182,7 +3192,7 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
     let pending: { order: Record<string, unknown>; cancellation: Record<string, unknown>; refunds: PendingCancellationRefund[] } | number;
     try {
       await ensureOrderAccessSchema();
-      if (selectedChargeIds.length > 0) {
+      if (selectedChargeIds.length > 0 || walletRefundAmount > 0) {
         await ensureRefundSchema();
       }
       pending = await database!.transaction(async (tx) => {
@@ -3277,6 +3287,65 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
           }
         }
 
+        const walletAllocationPlan: Array<{
+          spendId: string;
+          source: string;
+          amount: number;
+        }> = [];
+        if (walletRefundAmount > 0) {
+          const spends = await tx.query<{
+            id: string;
+            grant_id: string;
+            source: string;
+            amount: number | string;
+          }>(
+            `select ws.id, ws.grant_id, wg.source, ws.amount
+             from wallet_spends ws
+             join wallet_grants wg on wg.id = ws.grant_id
+             where ws.order_id = $1 and ws.customer_id = $2
+             order by case when wg.source in ('gift_code', 'referral_reward') then 0 else 1 end desc, wg.created_at desc, wg.id desc
+             for update of ws`,
+            [orderId, order.customer_id],
+          );
+          const refundedRows = await tx.query<{
+            spend_id: string;
+            amount: number | string;
+          }>(
+            "select spend_id, coalesce(sum(amount), 0) as amount from wallet_refund_allocations where order_id = $1 group by spend_id",
+            [orderId],
+          );
+          const refundedBySpend = new Map(
+            refundedRows.rows.map((row) => [row.spend_id, Number(row.amount)]),
+          );
+          const remaining = spends.rows.map((row) => ({
+            ...row,
+            remaining: Number(row.amount) - (refundedBySpend.get(row.id) ?? 0),
+          }));
+          const totalRemaining = remaining.reduce(
+            (sum, row) => sum + Math.max(0, row.remaining),
+            0,
+          );
+          if (walletRefundAmount > totalRemaining) {
+            return 409;
+          }
+          let need = walletRefundAmount;
+          for (const row of remaining) {
+            if (need <= 0) {
+              break;
+            }
+            const take = Math.min(Math.max(0, row.remaining), need);
+            if (take <= 0) {
+              continue;
+            }
+            walletAllocationPlan.push({
+              spendId: row.id,
+              source: row.source,
+              amount: take,
+            });
+            need -= take;
+          }
+        }
+
         const activeAttempts = await tx.query<{ id: string }>(
           "select id from settlement_attempts where customer_id = $1 and status = 'active' and (subject = $2 or draft_id = $3) for update",
           [order.customer_id, `final_payment:${orderId}`, order.draft_id],
@@ -3327,6 +3396,32 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
             chargeId: charge.telegram_charge_id,
             payerTelegramId: Number(charge.payer_telegram_id),
           });
+        }
+        if (walletAllocationPlan.length > 0) {
+          const walletRequestId = randomUUID();
+          await tx.query(
+            "insert into refund_requests (id, order_id, status) values ($1, $2, 'confirmed')",
+            [walletRequestId, orderId],
+          );
+          for (const allocation of walletAllocationPlan) {
+            const grantId = randomUUID();
+            await tx.query(
+              "insert into wallet_grants (id, customer_id, source, amount, created_at) values ($1, $2, $3, $4, $5)",
+              [grantId, order.customer_id, allocation.source, allocation.amount, decidedAt],
+            );
+            await tx.query(
+              "insert into wallet_refund_allocations (id, refund_request_id, order_id, spend_id, grant_id, amount, created_at) values ($1, $2, $3, $4, $5, $6, $7)",
+              [
+                randomUUID(),
+                walletRequestId,
+                orderId,
+                allocation.spendId,
+                grantId,
+                allocation.amount,
+                decidedAt,
+              ],
+            );
+          }
         }
         await tx.query(
           "insert into audit_entries (manager, role, target, reason, created_at) values ($1, $2, $3, $4, $5)",
