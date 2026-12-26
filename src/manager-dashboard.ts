@@ -717,9 +717,10 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
         id: string;
         service: string;
         status: string;
+        version: number | string;
         quote: unknown;
         intake: unknown;
-      }>("select id, service, status, quote, intake from orders where id = $1", [orderId]);
+      }>("select id, service, status, version, quote, intake from orders where id = $1", [orderId]);
       const order = orderRows.rows[0];
       if (!order) {
         return new Response(null, { status: 404 });
@@ -739,6 +740,7 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
           id: order.id,
           service: order.service,
           status: order.status,
+          version: Number(order.version),
           quote: order.quote,
           intake: order.intake,
           files: fileRows.rows.map((file) => ({
