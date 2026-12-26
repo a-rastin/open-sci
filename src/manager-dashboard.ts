@@ -3205,6 +3205,21 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
         if (order.status === "delivered" || order.status === "cancelled" || order.status === "rejected") {
           return 409;
         }
+        const blockingDelivery = await tx.query(
+          `select 1 from (
+             select 1 from work_items
+             where order_id = $1 and kind = 'delivery'
+               and status in ('in_progress', 'review')
+             union all
+             select 1 from delivery_attempts da
+             join work_items wi on wi.id = da.work_id
+             where wi.order_id = $1 and da.status in ('in_flight', 'review')
+           ) blocking limit 1`,
+          [orderId],
+        );
+        if (blockingDelivery.rows.length > 0) {
+          return 409;
+        }
 
         const paymentRows = selectedChargeIds.length > 0
           ? await tx.query<{
