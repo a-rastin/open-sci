@@ -1500,56 +1500,83 @@ export function createPrivateDrfHandler({
               { status: 422 },
             );
           }
-          const orderRows = await database.query<{
-            status: string;
-            selected_deliverable_version: number | string | null;
-            archive_file_id: string | null;
-          }>(
-            "select o.status, o.selected_deliverable_version, d.archive_file_id from orders o left join deliverables d on d.order_id = o.id and d.version = o.selected_deliverable_version where o.id = $1 and o.customer_id = $2",
-            [work.order_id, work.customer_id],
-          );
-          const order = orderRows.rows[0];
-          if (
-            !order ||
-            order.selected_deliverable_version == null ||
-            !order.archive_file_id
-          ) {
-            return Response.json(
-              { outcome: "unsupported_work" },
-              { status: 422 },
+          const orderId = work.order_id;
+          const customerId = work.customer_id;
+          const readDeliveryTarget = async (): Promise<
+            | { response: Response }
+            | {
+                order: { archive_file_id: string };
+                destination: number;
+              }
+          > => {
+            const orderRows = await database.query<{
+              status: string;
+              selected_deliverable_version: number | string | null;
+              archive_file_id: string | null;
+            }>(
+              "select o.status, o.selected_deliverable_version, d.archive_file_id from orders o left join deliverables d on d.order_id = o.id and d.version = o.selected_deliverable_version where o.id = $1 and o.customer_id = $2",
+              [orderId, customerId],
             );
-          }
-          const installmentRows = await database.query<{
-            kind: string;
-            status: string;
-          }>(
-            "select kind, status from installment_payments where order_id = $1",
-            [work.order_id],
-          );
-          const settledKinds = new Set(
-            installmentRows.rows
-              .filter((row) => row.status === "settled")
-              .map((row) => row.kind),
-          );
-          if (
-            order.status !== "awaiting_delivery" ||
-            !settledKinds.has("deposit") ||
-            !settledKinds.has("final_payment")
-          ) {
-            return Response.json({ outcome: "delivery_blocked" }, { status: 409 });
-          }
-          const associationRows = await database.query<{
-            telegram_id: number | string;
-          }>(
-            "select telegram_id from customer_associations where customer_id = $1 and active = true limit 1",
-            [work.customer_id],
-          );
-          const destination = Number(associationRows.rows[0]?.telegram_id);
-          if (!Number.isSafeInteger(destination)) {
-            return Response.json(
-              { outcome: "dependency_unavailable" },
-              { status: 503 },
+            const order = orderRows.rows[0];
+            if (
+              !order ||
+              order.selected_deliverable_version == null ||
+              !order.archive_file_id
+            ) {
+              return {
+                response: Response.json(
+                  { outcome: "unsupported_work" },
+                  { status: 422 },
+                ),
+              };
+            }
+            const installmentRows = await database.query<{
+              kind: string;
+              status: string;
+            }>(
+              "select kind, status from installment_payments where order_id = $1",
+              [orderId],
             );
+            const settledKinds = new Set(
+              installmentRows.rows
+                .filter((row) => row.status === "settled")
+                .map((row) => row.kind),
+            );
+            if (
+              order.status !== "awaiting_delivery" ||
+              !settledKinds.has("deposit") ||
+              !settledKinds.has("final_payment")
+            ) {
+              return {
+                response: Response.json(
+                  { outcome: "delivery_blocked" },
+                  { status: 409 },
+                ),
+              };
+            }
+            const associationRows = await database.query<{
+              telegram_id: number | string;
+            }>(
+              "select telegram_id from customer_associations where customer_id = $1 and active = true limit 1",
+              [customerId],
+            );
+            const destination = Number(associationRows.rows[0]?.telegram_id);
+            if (!Number.isSafeInteger(destination)) {
+              return {
+                response: Response.json(
+                  { outcome: "dependency_unavailable" },
+                  { status: 503 },
+                ),
+              };
+            }
+            return {
+              order: { archive_file_id: order.archive_file_id },
+              destination,
+            };
+          };
+          const initialTarget = await readDeliveryTarget();
+          if ("response" in initialTarget) {
+            return initialTarget.response;
           }
           const claimed = await database.query<{ id: string }>(
             "update work_items set status = 'in_progress' where id = $1 and status = 'pending' returning id",
@@ -1558,6 +1585,11 @@ export function createPrivateDrfHandler({
           if (claimed.rows.length === 0) {
             return Response.json({ outcome: "already_processed" }, { status: 200 });
           }
+          const target = await readDeliveryTarget();
+          if ("response" in target) {
+            return target.response;
+          }
+          const { order, destination } = target;
           let response: Response;
           try {
             response = await fetch(
