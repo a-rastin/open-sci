@@ -1589,9 +1589,16 @@ export function createPrivateDrfHandler({
               destination,
             };
           };
+          const blockWork = async (response: Response): Promise<Response> => {
+            await database.query(
+              "update work_items set status = 'failed' where id = $1 and status in ('pending', 'in_progress')",
+              [body.work_id],
+            );
+            return response;
+          };
           const initialTarget = await readDeliveryTarget();
           if ("response" in initialTarget) {
-            return initialTarget.response;
+            return blockWork(initialTarget.response);
           }
           const claimed = await database.query<{ id: string }>(
             "update work_items set status = 'in_progress' where id = $1 and status = 'pending' returning id",
@@ -1602,7 +1609,7 @@ export function createPrivateDrfHandler({
           }
           const target = await readDeliveryTarget();
           if ("response" in target) {
-            return target.response;
+            return blockWork(target.response);
           }
           const { order, destination } = target;
           const attemptId = randomUUID();

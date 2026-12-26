@@ -977,8 +977,9 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
         quote: unknown;
         intake: unknown;
         due_at: Date | string | null;
+        customer_id: string;
         selected_deliverable_version: number | string | null;
-      }>("select id, service, status, version, quote, intake, due_at, selected_deliverable_version from orders where id = $1", [orderId]);
+      }>("select id, service, status, version, quote, intake, due_at, customer_id, selected_deliverable_version from orders where id = $1", [orderId]);
       const order = orderRows.rows[0];
       if (!order) {
         return new Response(null, { status: 404 });
@@ -1000,6 +1001,32 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
         "select da.id, da.work_id, da.destination_chat_id, da.archive_file_id, da.status, da.telegram_message_id, da.created_at from delivery_attempts da join work_items wi on wi.id = da.work_id where wi.order_id = $1 order by da.created_at, da.id",
         [orderId],
       );
+      const deliveryProblems: Array<{ reason: string }> = [];
+      if (order.status === "awaiting_delivery" && order.selected_deliverable_version != null) {
+        const installmentRows = await database.query<{ kind: string; status: string }>(
+          "select kind, status from installment_payments where order_id = $1",
+          [orderId],
+        );
+        const settledKinds = new Set(
+          installmentRows.rows.filter((row) => row.status === "settled").map((row) => row.kind),
+        );
+        if (settledKinds.has("deposit") && settledKinds.has("final_payment")) {
+          const deliverableRows = await database.query<{ archive_file_id: string | null }>(
+            "select archive_file_id from deliverables where order_id = $1 and version = $2",
+            [orderId, Number(order.selected_deliverable_version)],
+          );
+          if (!deliverableRows.rows[0]?.archive_file_id) {
+            deliveryProblems.push({ reason: "archive_unavailable" });
+          }
+          const destinationRows = await database.query(
+            "select 1 from customer_associations where customer_id = $1 and active = true limit 1",
+            [order.customer_id],
+          );
+          if (destinationRows.rows.length === 0) {
+            deliveryProblems.push({ reason: "destination_unavailable" });
+          }
+        }
+      }
       await database.query(
         "insert into audit_entries (manager, role, target, reason, created_at) values ($1, $2, $3, $4, $5)",
         [manager.name, "fulfilment", orderId, "order_detail_read", now()],
@@ -1037,6 +1064,7 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
                 : Number(attempt.telegram_message_id),
             created_at: new Date(attempt.created_at).toISOString(),
           })),
+          delivery_problems: deliveryProblems,
         },
       });
     } catch {
