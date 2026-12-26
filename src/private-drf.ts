@@ -4,6 +4,15 @@ import type { PGlite } from "@electric-sql/pglite";
 
 import { DEGREE_LABELS, SERVICE_LABELS, STUDY_TYPES, ensurePriceCatalog, readCatalog } from "./price-catalog";
 
+type GiftCodeRedemptionRequest = {
+  actorTelegramId: number;
+  code: string;
+};
+
+type GiftCodeRedemptionResult =
+  | { outcome: "redeemed"; creditedStars: number }
+  | { outcome: "rejected" };
+
 type PrivateDrfHandlerOptions = {
   workloadCredential: string;
   database: PGlite;
@@ -11,6 +20,9 @@ type PrivateDrfHandlerOptions = {
   now?: () => Date;
   enqueueWork?: (workId: string) => void | Promise<void>;
   botToken?: string;
+  redeemGiftCode?: (
+    request: GiftCodeRedemptionRequest,
+  ) => Promise<GiftCodeRedemptionResult>;
 };
 
 type VerifyContactBody = {
@@ -825,6 +837,7 @@ export function createPrivateDrfHandler({
   now = () => new Date(),
   enqueueWork,
   botToken,
+  redeemGiftCode,
 }: PrivateDrfHandlerOptions) {
   let schemaReady: Promise<unknown> | undefined;
   const windows = new Map<number, { start: number; count: number }>();
@@ -1689,6 +1702,22 @@ export function createPrivateDrfHandler({
                   return { status: 422, outcome: "invalid_answer" };
                 }
                 storedAnswer = check.stored;
+                if (field === "gift_code" && !skip) {
+                  const redemption = redeemGiftCode
+                    ? await redeemGiftCode({
+                        actorTelegramId: actorId,
+                        code: (value ?? "").trim(),
+                      })
+                    : { outcome: "rejected" as const };
+                  if (redemption.outcome !== "redeemed") {
+                    await tx.query(
+                      "update idempotency_keys set status = $2, outcome = $3, customer_id = $4, draft_id = $5 where idempotency_key = $1",
+                      [idempotencyKey, 422, "gift_code_rejected", customerId, draftId],
+                    );
+                    return { status: 422, outcome: "gift_code_rejected" };
+                  }
+                  storedAnswer = null;
+                }
               }
               const steps = SERVICE_STEPS[row.service] ?? THESIS_PROPOSAL_STEPS;
               const stepIndex = steps.indexOf(field);
@@ -1761,6 +1790,9 @@ export function createPrivateDrfHandler({
           }
           if (result.outcome === "invalid_answer") {
             return Response.json({ outcome: "invalid_answer" }, { status: 422 });
+          }
+          if (result.outcome === "gift_code_rejected") {
+            return Response.json({ outcome: "gift_code_rejected" }, { status: 422 });
           }
           return Response.json({ outcome: "conflict" }, { status: 409 });
         } catch {
