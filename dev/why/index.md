@@ -43,6 +43,8 @@ name: index
 
 ## G
 
+- [Gift code](gift-code.md) — pre-pricing optional prompt without repricing, and fail-closed injected redemption handoff with durable rejection replay
+
 ## H
 
 ## I
