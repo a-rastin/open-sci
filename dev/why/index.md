@@ -87,7 +87,9 @@ name: index
 ## R
 
 - [Referral attribution](referral-attribution.md) — deferred verified-Customer Invitation Link candidates, latest-valid handling, and Deposit-time frozen Order referrer
+- [Referral rewards](referral-rewards.md) — net customer funding eligibility, first-delivery 100-Star grant, single reward, and identity-free statistics
 - [Refunds](refunds.md) — full-charge original-payer XTR refunds, persisted attempts with ambiguous review, separate redacted refund status, compensation refund requests with mismatch review, and Telegram reconciliation of in-review refunds without resending
+- [Revision requests](revision-requests.md) — submission-time free eligibility and locked seeded fees, review-gated Paid Revision settlement on a separate charge subject, and 96-hour confirmation deadline
 
 ## S
 
