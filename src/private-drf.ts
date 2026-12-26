@@ -54,6 +54,7 @@ type VerifyContactBody = {
   skip?: unknown;
   option?: unknown;
   funding?: unknown;
+  expected_split?: unknown;
   amount?: unknown;
   file?: {
     file_id?: unknown;
@@ -2693,8 +2694,16 @@ export function createPrivateDrfHandler({
       const draftId = body.draft_id;
       const version = body.version;
       const funding = body.funding;
+      const expectedSplit =
+        body.action === "commit-checkout"
+          ? (body.expected_split as
+              | { wallet_amount?: unknown; xtr_amount?: unknown }
+              | null
+              | undefined)
+          : undefined;
       if (
-        body.action !== "propose-checkout" ||
+        (body.action !== "propose-checkout" &&
+          body.action !== "commit-checkout") ||
         typeof actorId !== "number" ||
         !Number.isSafeInteger(actorId) ||
         body.chat?.type !== "private" ||
@@ -2705,7 +2714,14 @@ export function createPrivateDrfHandler({
         draftId.length === 0 ||
         typeof version !== "number" ||
         !Number.isSafeInteger(version) ||
-        (funding !== "xtr" && funding !== "wallet")
+        (funding !== "xtr" && funding !== "wallet") ||
+        (body.action === "commit-checkout" &&
+          (typeof expectedSplit?.wallet_amount !== "number" ||
+            !Number.isSafeInteger(expectedSplit.wallet_amount) ||
+            expectedSplit.wallet_amount < 0 ||
+            typeof expectedSplit?.xtr_amount !== "number" ||
+            !Number.isSafeInteger(expectedSplit.xtr_amount) ||
+            expectedSplit.xtr_amount < 0))
       ) {
         return Response.json({ outcome: "invalid_request" }, { status: 422 });
       }
@@ -2760,11 +2776,26 @@ export function createPrivateDrfHandler({
             wallet_amount: walletAmount,
             xtr_amount: deposit - walletAmount,
           };
-          return { status: 200, outcome: "checkout_proposed", split };
+          if (
+            body.action === "commit-checkout" &&
+            expectedSplit &&
+            (expectedSplit.wallet_amount !== split.wallet_amount ||
+              expectedSplit.xtr_amount !== split.xtr_amount)
+          ) {
+            return { status: 200, outcome: "checkout_split_changed", split };
+          }
+          return {
+            status: 200,
+            outcome:
+              body.action === "commit-checkout"
+                ? "checkout_committed"
+                : "checkout_proposed",
+            split,
+          };
         });
         if ("split" in result && result.split) {
           return Response.json(
-            { outcome: "checkout_proposed", split: result.split },
+            { outcome: result.outcome, split: result.split },
             { status: 200 },
           );
         }
