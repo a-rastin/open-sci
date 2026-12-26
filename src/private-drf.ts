@@ -50,6 +50,7 @@ type VerifyContactBody = {
   value?: unknown;
   skip?: unknown;
   option?: unknown;
+  funding?: unknown;
   file?: {
     file_id?: unknown;
     file_unique_id?: unknown;
@@ -822,6 +823,20 @@ const SCHEMA = `
     bytes bytea not null,
     created_at timestamptz not null default now()
   );
+  create table if not exists settlement_attempts (
+    id text primary key,
+    customer_id text not null references customers(id),
+    draft_id text not null,
+    subject text not null,
+    payer_telegram_id bigint not null,
+    funding text not null,
+    amount integer not null,
+    payload_token text not null unique,
+    status text not null default 'active',
+    invoice jsonb not null,
+    created_at timestamptz not null default now()
+  );
+  create unique index if not exists settlement_attempts_active_subject on settlement_attempts(subject) where status = 'active';
 `;
 
 const conflictResult: MutationResult = {
@@ -960,6 +975,7 @@ export function createPrivateDrfHandler({
         url.pathname !== "/private/v1/customer-identity/read-commerce-attempt" &&
         url.pathname !== "/private/v1/customer-identity/resolve-destination" &&
         url.pathname !== "/private/v1/customer-identity/pre-checkout-eligibility" &&
+        url.pathname !== "/private/v1/payments/start-settlement" &&
         url.pathname !== "/private/v1/work/sweep")
     ) {
       return new Response(null, { status: 404 });
@@ -2225,6 +2241,210 @@ export function createPrivateDrfHandler({
         }
         if (result.status === 403) {
           return Response.json({ outcome: "forbidden" }, { status: 403 });
+        }
+        return Response.json({ outcome: "conflict" }, { status: 409 });
+      } catch {
+        return Response.json({ outcome: "dependency_unavailable" }, { status: 503 });
+      }
+    }
+
+    if (url.pathname === "/private/v1/payments/start-settlement") {
+      let body: VerifyContactBody;
+      try {
+        body = (await request.json()) as VerifyContactBody;
+      } catch {
+        return Response.json({ outcome: "invalid_request" }, { status: 422 });
+      }
+      const actorId = body.actor?.telegram_id;
+      const draftId = body.draft_id;
+      const version = body.version;
+      if (
+        body.action !== "start-settlement" ||
+        typeof actorId !== "number" ||
+        !Number.isSafeInteger(actorId) ||
+        body.chat?.type !== "private" ||
+        body.chat?.id !== actorId ||
+        typeof body.update_id !== "number" ||
+        !Number.isSafeInteger(body.update_id) ||
+        typeof draftId !== "string" ||
+        draftId.length === 0 ||
+        typeof version !== "number" ||
+        !Number.isSafeInteger(version) ||
+        body.funding !== "xtr"
+      ) {
+        return Response.json({ outcome: "invalid_request" }, { status: 422 });
+      }
+      const idempotencyKey = request.headers.get("idempotency-key");
+      const expectedIdempotencyKey = `${body.update_id}:start-settlement`;
+      if (!idempotencyKey || idempotencyKey !== expectedIdempotencyKey) {
+        return Response.json({ outcome: "invalid_idempotency_key" }, { status: 422 });
+      }
+      const requestHash = createHash("sha256")
+        .update(
+          JSON.stringify([
+            body.update_id,
+            body.action,
+            actorId,
+            body.chat?.id ?? null,
+            body.chat?.type,
+            draftId,
+            version,
+            body.funding,
+          ]),
+        )
+        .digest("hex");
+      type SettlementResult = {
+        status: number;
+        outcome: string;
+        invoice?: unknown;
+      };
+      type SettlementAttemptRow = {
+        id: string;
+        invoice: unknown;
+        payload_token: string;
+      };
+      const parseInvoice = (value: unknown) =>
+        typeof value === "string" ? JSON.parse(value) : value;
+      try {
+        await ensureSchema();
+        const result = await database.transaction(
+          async (tx): Promise<SettlementResult> => {
+            const reserved = await tx.query(
+              "insert into idempotency_keys (idempotency_key, request_hash) values ($1, $2) on conflict (idempotency_key) do nothing returning idempotency_key",
+              [idempotencyKey, requestHash],
+            );
+            if (reserved.rows.length === 0) {
+              const existing = await tx.query<StoredIdempotencyRow>(
+                "select request_hash, status, outcome, customer_id, approval_token, attempt_id, draft_id from idempotency_keys where idempotency_key = $1",
+                [idempotencyKey],
+              );
+              const stored = existing.rows[0];
+              if (!stored || !sameRequest(stored, requestHash) || !stored.attempt_id) {
+                return { status: 409, outcome: "conflict" };
+              }
+              const attempt = await tx.query<SettlementAttemptRow>(
+                "select id, invoice, payload_token from settlement_attempts where id = $1",
+                [stored.attempt_id],
+              );
+              if (attempt.rows.length === 0) {
+                return { status: 409, outcome: "conflict" };
+              }
+              return {
+                status: stored.status ?? 409,
+                outcome: stored.outcome ?? "conflict",
+                invoice: parseInvoice(attempt.rows[0].invoice),
+              };
+            }
+            const release = () =>
+              tx.query("delete from idempotency_keys where idempotency_key = $1", [
+                idempotencyKey,
+              ]);
+            const association = await tx.query<{ customer_id: string }>(
+              "select customer_id from customer_associations where telegram_id = $1 and active = true",
+              [actorId],
+            );
+            if (association.rows.length === 0) {
+              await release();
+              return { status: 403, outcome: "forbidden" };
+            }
+            const customerId = association.rows[0].customer_id;
+            const draft = await tx.query<OrderDraftRow>(
+              "select id, customer_id, service, version, step, started_at, expires_at, answers, offer, quote from order_drafts where id = $1",
+              [draftId],
+            );
+            const row = draft.rows[0];
+            if (!row || row.customer_id !== customerId) {
+              await release();
+              return { status: 404, outcome: "not_found" };
+            }
+            if (now().getTime() >= new Date(row.expires_at).getTime()) {
+              await release();
+              return { status: 409, outcome: "draft_expired" };
+            }
+            if (Number(row.version) !== version) {
+              await release();
+              return { status: 409, outcome: "stale_version" };
+            }
+            const quote = parseJsonValue(row.quote) as {
+              deposit_amount?: unknown;
+            } | null;
+            const deposit = quote?.deposit_amount;
+            if (
+              typeof deposit !== "number" ||
+              !Number.isSafeInteger(deposit) ||
+              deposit <= 0
+            ) {
+              await release();
+              return { status: 422, outcome: "invalid_quote" };
+            }
+            const subject = `deposit:${draftId}`;
+            const existingAttempt = await tx.query<SettlementAttemptRow>(
+              "select id, invoice, payload_token from settlement_attempts where subject = $1 and funding = $2 and status = 'active'",
+              [subject, body.funding],
+            );
+            if (existingAttempt.rows.length > 0) {
+              const attempt = existingAttempt.rows[0];
+              await tx.query(
+                "update idempotency_keys set status = $2, outcome = $3, customer_id = $4, attempt_id = $5, draft_id = $6 where idempotency_key = $1",
+                [idempotencyKey, 200, "invoice_issued", customerId, attempt.id, draftId],
+              );
+              return {
+                status: 200,
+                outcome: "invoice_issued",
+                invoice: parseInvoice(attempt.invoice),
+              };
+            }
+            const attemptId = randomUUID();
+            const payloadToken = randomBytes(18).toString("base64url");
+            const invoice = {
+              title: `پرداخت بیعانه ${SERVICE_LABELS[row.service] ?? row.service}`,
+              description: "پرداخت بیعانه برای شروع سفارش",
+              payload: payloadToken,
+              provider_token: "",
+              currency: "XTR",
+              prices: [{ label: "بیعانه", amount: deposit }],
+            };
+            await tx.query(
+              "insert into settlement_attempts (id, customer_id, draft_id, subject, payer_telegram_id, funding, amount, payload_token, invoice) values ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb)",
+              [
+                attemptId,
+                customerId,
+                draftId,
+                subject,
+                actorId,
+                body.funding,
+                deposit,
+                payloadToken,
+                JSON.stringify(invoice),
+              ],
+            );
+            await tx.query(
+              "update idempotency_keys set status = $2, outcome = $3, customer_id = $4, attempt_id = $5, draft_id = $6 where idempotency_key = $1",
+              [idempotencyKey, 200, "invoice_issued", customerId, attemptId, draftId],
+            );
+            return { status: 200, outcome: "invoice_issued", invoice };
+          },
+        );
+        if (result.outcome === "invoice_issued") {
+          return Response.json(
+            { outcome: "invoice_issued", invoice: result.invoice },
+            { status: 200 },
+          );
+        }
+        if (result.status === 403) {
+          return Response.json({ outcome: "forbidden" }, { status: 403 });
+        }
+        if (result.status === 404) {
+          return Response.json({ outcome: "not_found" }, { status: 404 });
+        }
+        if (result.outcome === "draft_expired") {
+          return Response.json({ outcome: "draft_expired" }, { status: 409 });
+        }
+        if (result.outcome === "stale_version") {
+          return Response.json({ outcome: "stale_version" }, { status: 409 });
+        }
+        if (result.outcome === "invalid_quote") {
+          return Response.json({ outcome: "invalid_quote" }, { status: 422 });
         }
         return Response.json({ outcome: "conflict" }, { status: 409 });
       } catch {
