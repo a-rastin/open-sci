@@ -3650,6 +3650,13 @@ export function createPrivateDrfHandler({
             if (!draft || draft.customer_id !== attempt.customer_id) {
               return markInapplicable();
             }
+            const association = await tx.query(
+              "select 1 from customer_associations where customer_id = $1 and telegram_id = $2 and active = true",
+              [attempt.customer_id, actorId],
+            );
+            if (association.rows.length === 0) {
+              return recordCompensation();
+            }
             if (now().getTime() >= new Date(draft.expires_at).getTime()) {
               return recordCompensation();
             }
