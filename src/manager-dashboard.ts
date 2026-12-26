@@ -2,6 +2,7 @@ import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from
 import type { PGlite } from "@electric-sql/pglite";
 
 import { ensurePriceCatalog, readCatalog } from "./price-catalog";
+import { createPrivateDrfHandler } from "./private-drf";
 
 type ManagerAccount = {
   name: string;
@@ -1157,6 +1158,148 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
     return attemptRefund(pending);
   };
 
+  const handlePaymentReconciliation = async (request: Request): Promise<Response> => {
+    const token = readCookie(request, "manager_session");
+    const session = token ? sessions.get(token) : undefined;
+    const currentTime = now().getTime();
+    if (
+      session &&
+      (currentTime - session.lastActivityAt >= IDLE_TIMEOUT_MS ||
+        currentTime - session.signedInAt >= ABSOLUTE_TIMEOUT_MS)
+    ) {
+      if (token) sessions.delete(token);
+      return new Response(null, { status: 401 });
+    }
+    const manager = session
+      ? managers.find((candidate) => candidate.name === session.name)
+      : undefined;
+    if (!manager) {
+      return new Response(null, { status: 401 });
+    }
+    session.lastActivityAt = currentTime;
+
+    const csrfCookie = readCookie(request, "manager_csrf");
+    const csrfHeader = request.headers.get("x-csrf-token");
+    if (!csrfCookie || !csrfHeader || !safeEqual(csrfCookie, csrfHeader)) {
+      return new Response(null, { status: 403 });
+    }
+
+    if (!manager.permissions?.includes("commerce")) {
+      return new Response(null, { status: 403 });
+    }
+
+    if (!botToken) {
+      return new Response(null, { status: 503 });
+    }
+
+    let transactions: unknown[];
+    try {
+      const response = await fetch(
+        `https://api.telegram.org/bot${botToken}/getStarTransactions`,
+        { method: "GET" },
+      );
+      const payload = (await response.json()) as {
+        ok?: unknown;
+        result?: { transactions?: unknown };
+      };
+      if (
+        !response.ok ||
+        payload?.ok !== true ||
+        !Array.isArray(payload.result?.transactions)
+      ) {
+        return Response.json(
+          { outcome: "reconciliation_unavailable" },
+          { status: 502 },
+        );
+      }
+      transactions = payload.result.transactions;
+    } catch {
+      return Response.json(
+        { outcome: "reconciliation_unavailable" },
+        { status: 502 },
+      );
+    }
+
+    const privateHandler = createPrivateDrfHandler({
+      workloadCredential: "reconciliation",
+      database: database!,
+      now,
+    });
+
+    for (const transaction of transactions) {
+      if (!transaction || typeof transaction !== "object") {
+        continue;
+      }
+      const entry = transaction as {
+        id?: unknown;
+        amount?: unknown;
+        source?: {
+          type?: unknown;
+          user?: { id?: unknown };
+          invoice_payload?: unknown;
+        };
+      };
+      const payerId = entry.source?.user?.id;
+      const payloadToken = entry.source?.invoice_payload;
+      if (
+        entry.source?.type !== "user" ||
+        typeof entry.id !== "string" ||
+        entry.id.length === 0 ||
+        typeof payerId !== "number" ||
+        !Number.isSafeInteger(payerId) ||
+        typeof payloadToken !== "string" ||
+        payloadToken.length === 0 ||
+        typeof entry.amount !== "number" ||
+        !Number.isSafeInteger(entry.amount) ||
+        entry.amount <= 0
+      ) {
+        continue;
+      }
+      try {
+        const result = await privateHandler(
+          new Request("https://django.internal/private/v1/payments/events", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: "Bearer reconciliation",
+              "Idempotency-Key": "0:successful_payment",
+            },
+            body: JSON.stringify({
+              update_id: 0,
+              action: "ingest-payment-event",
+              kind: "successful_payment",
+              actor: { telegram_id: payerId },
+              chat: { id: payerId, type: "private" },
+              payment: {
+                currency: "XTR",
+                total_amount: entry.amount,
+                invoice_payload: payloadToken,
+                telegram_payment_charge_id: entry.id,
+                provider_payment_charge_id: "",
+              },
+            }),
+          }),
+        );
+        if (!result.ok) {
+          return Response.json(
+            { outcome: "reconciliation_unavailable" },
+            { status: 503 },
+          );
+        }
+      } catch {
+        return Response.json(
+          { outcome: "reconciliation_unavailable" },
+          { status: 503 },
+        );
+      }
+    }
+
+    return Response.json(
+      { outcome: "reconciliation_completed" },
+      { status: 200 },
+    );
+  };
+
   const handleRefundsRead = async (request: Request): Promise<Response> => {
     const token = readCookie(request, "manager_session");
     const session = token ? sessions.get(token) : undefined;
@@ -1263,6 +1406,10 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
 
     if (request.method === "POST" && url.pathname === "/managers/gift-codes") {
       return database ? handleGiftCodes(request) : new Response(null, { status: 503 });
+    }
+
+    if (request.method === "POST" && url.pathname === "/managers/payment-reconciliation") {
+      return database ? handlePaymentReconciliation(request) : new Response(null, { status: 503 });
     }
 
     return new Response(null, { status: 404 });
