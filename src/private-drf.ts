@@ -774,13 +774,13 @@ const settleFinalPayment = async (
     allocations: WalletAllocation[];
     now: Date;
   },
-): Promise<boolean> => {
+): Promise<string | null> => {
   const transitioned = await tx.query<{ id: string }>(
     "update orders set status = 'awaiting_delivery', version = version + 1 where id = $1 and customer_id = $2 and status = 'awaiting_final_payment' returning id",
     [input.orderId, input.customerId],
   );
   if (transitioned.rows.length === 0) {
-    return false;
+    return null;
   }
   for (const allocation of input.allocations) {
     await tx.query(
@@ -799,11 +799,12 @@ const settleFinalPayment = async (
     "update installment_payments set status = 'settled' where order_id = $1 and kind = 'final_payment' and status = 'outstanding'",
     [input.orderId],
   );
+  const workId = randomUUID();
   await tx.query(
     "insert into work_items (id, kind, customer_id, order_id) values ($1, 'delivery', $2, $3)",
-    [randomUUID(), input.customerId, input.orderId],
+    [workId, input.customerId, input.orderId],
   );
-  return true;
+  return workId;
 };
 
 const resolveReferrerCustomerId = async (
@@ -3305,6 +3306,7 @@ export function createPrivateDrfHandler({
       type CheckoutResult = {
         status: number;
         outcome: string;
+        workId?: string;
         split?: {
           draft_id?: string;
           order_id?: string;
@@ -3437,15 +3439,15 @@ export function createPrivateDrfHandler({
                   customerId,
                   split.wallet_amount,
                 );
-                if (
-                  !allocations ||
-                  !(await settleFinalPayment(tx, {
-                    orderId,
-                    customerId,
-                    allocations,
-                    now: now(),
-                  }))
-                ) {
+                const workId = allocations
+                  ? await settleFinalPayment(tx, {
+                      orderId,
+                      customerId,
+                      allocations,
+                      now: now(),
+                    })
+                  : null;
+                if (!workId) {
                   await releaseCommitKey();
                   return { status: 409, outcome: "conflict" };
                 }
@@ -3461,7 +3463,7 @@ export function createPrivateDrfHandler({
                     ],
                   );
                 }
-                return { status: 200, outcome: "checkout_committed" };
+                return { status: 200, outcome: "checkout_committed", workId };
               }
               const allocations =
                 split.wallet_amount > 0
@@ -3759,6 +3761,13 @@ export function createPrivateDrfHandler({
           return { status: 200, outcome, split };
         },
         );
+        if (result.workId && enqueueWork) {
+          try {
+            await enqueueWork(result.workId);
+          } catch {
+            // Durable work remains due for the periodic sweep.
+          }
+        }
         if ("split" in result && result.split) {
           return Response.json(
             { outcome: result.outcome, split: result.split },
@@ -4062,6 +4071,7 @@ export function createPrivateDrfHandler({
       type PaymentEventResult = {
         status: number;
         outcome: string;
+        workId?: string;
         order?: OrderView;
       };
       const loadOrder = async (
@@ -4264,7 +4274,7 @@ export function createPrivateDrfHandler({
                 "select grant_id, amount from wallet_holds where attempt_id = $1 and customer_id = $2 and status = 'active' order by grant_id for update",
                 [attempt.id, attempt.customer_id],
               );
-              const settled = await settleFinalPayment(tx, {
+              const workId = await settleFinalPayment(tx, {
                 orderId,
                 customerId: attempt.customer_id,
                 allocations: holds.rows.map((hold) => ({
@@ -4273,7 +4283,7 @@ export function createPrivateDrfHandler({
                 })),
                 now: now(),
               });
-              if (!settled) {
+              if (!workId) {
                 return markInapplicable();
               }
               if (holds.rows.length > 0) {
@@ -4293,6 +4303,7 @@ export function createPrivateDrfHandler({
               return {
                 status: 200,
                 outcome: "settled",
+                workId,
                 order: await loadOrder(tx, orderId),
               };
             }
@@ -4422,6 +4433,13 @@ export function createPrivateDrfHandler({
             };
           },
         );
+        if (result.workId && enqueueWork) {
+          try {
+            await enqueueWork(result.workId);
+          } catch {
+            // Durable work remains due for the periodic sweep.
+          }
+        }
         if (result.outcome === "settled" || result.outcome === "duplicate") {
           return Response.json(
             { outcome: result.outcome, order: result.order },
