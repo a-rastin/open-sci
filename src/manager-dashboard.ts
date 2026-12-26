@@ -189,6 +189,10 @@ const ORDER_ACCESS_SCHEMA = `
   alter table orders add column if not exists accepted_at timestamptz;
   alter table orders add column if not exists due_at timestamptz;
   alter table orders add column if not exists selected_deliverable_version integer;
+  alter table orders add column if not exists cancellation_support_request text;
+  alter table orders add column if not exists cancellation_decision text;
+  alter table orders add column if not exists cancellation_reason text;
+  alter table orders add column if not exists cancellation_decided_at timestamptz;
   create table if not exists work_items (
     id text primary key,
     kind text not null,
@@ -979,7 +983,11 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
         due_at: Date | string | null;
         customer_id: string;
         selected_deliverable_version: number | string | null;
-      }>("select id, service, status, version, quote, intake, due_at, customer_id, selected_deliverable_version from orders where id = $1", [orderId]);
+        cancellation_support_request: string | null;
+        cancellation_decision: string | null;
+        cancellation_reason: string | null;
+        cancellation_decided_at: Date | string | null;
+      }>("select id, service, status, version, quote, intake, due_at, customer_id, selected_deliverable_version, cancellation_support_request, cancellation_decision, cancellation_reason, cancellation_decided_at from orders where id = $1", [orderId]);
       const order = orderRows.rows[0];
       if (!order) {
         return new Response(null, { status: 404 });
@@ -1029,7 +1037,7 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
       }
       await database.query(
         "insert into audit_entries (manager, role, target, reason, created_at) values ($1, $2, $3, $4, $5)",
-        [manager.name, "fulfilment", orderId, "order_detail_read", now()],
+        [manager.name, "fulfilment", `order_detail:${orderId}`, "order_detail_read", now()],
       );
       return Response.json({
         outcome: "order_detail_read",
@@ -1065,6 +1073,16 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
             created_at: new Date(attempt.created_at).toISOString(),
           })),
           delivery_problems: deliveryProblems,
+          cancellation: order.cancellation_decision
+            ? {
+                support_request: order.cancellation_support_request,
+                decision: order.cancellation_decision,
+                reason: order.cancellation_reason,
+                decided_at: order.cancellation_decided_at
+                  ? new Date(order.cancellation_decided_at).toISOString()
+                  : null,
+              }
+            : null,
         },
       });
     } catch {
@@ -3040,6 +3058,110 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
     }
   };
 
+  const handleCancellation = async (request: Request, orderId: string): Promise<Response> => {
+    const token = readCookie(request, "manager_session");
+    const session = token ? sessions.get(token) : undefined;
+    const currentTime = now().getTime();
+    if (
+      session &&
+      (currentTime - session.lastActivityAt >= IDLE_TIMEOUT_MS || currentTime - session.signedInAt >= ABSOLUTE_TIMEOUT_MS)
+    ) {
+      if (token) sessions.delete(token);
+      return new Response(null, { status: 401 });
+    }
+    const manager = session ? managers.find((candidate) => candidate.name === session.name) : undefined;
+    if (!manager) {
+      return new Response(null, { status: 401 });
+    }
+    session.lastActivityAt = currentTime;
+
+    const csrfCookie = readCookie(request, "manager_csrf");
+    const csrfHeader = request.headers.get("x-csrf-token");
+    if (!csrfCookie || !csrfHeader || !safeEqual(csrfCookie, csrfHeader)) {
+      return new Response(null, { status: 403 });
+    }
+
+    if (!manager.permissions?.includes("refund-decisions")) {
+      return new Response(null, { status: 403 });
+    }
+
+    let form: FormData;
+    try {
+      form = await request.formData();
+    } catch {
+      return new Response(null, { status: 400 });
+    }
+    const totp = String(form.get("totp") ?? "");
+    if (!totp || !safeEqual(totp, generateTotp(manager.totpSecret, currentTime))) {
+      return new Response(null, { status: 403 });
+    }
+    const rawVersion = String(form.get("version") ?? "");
+    const expectedVersion = /^[1-9]\d*$/.test(rawVersion) ? Number(rawVersion) : Number.NaN;
+    const supportRequest = String(form.get("support_request") ?? "").trim();
+    const decision = String(form.get("decision") ?? "").trim();
+    const reason = String(form.get("reason") ?? "").trim();
+    if (
+      !Number.isSafeInteger(expectedVersion) ||
+      !supportRequest ||
+      decision !== "declined" ||
+      !reason
+    ) {
+      return new Response(null, { status: 422 });
+    }
+
+    try {
+      await ensureOrderAccessSchema();
+      const recorded = await database!.transaction(async (tx) => {
+        const orderRows = await tx.query<{ status: string; version: number | string }>(
+          "select status, version from orders where id = $1 for update",
+          [orderId],
+        );
+        const order = orderRows.rows[0];
+        if (!order) {
+          return 404;
+        }
+        if (Number(order.version) !== expectedVersion) {
+          return 409;
+        }
+        const decidedAt = now();
+        await tx.query(
+          "update orders set version = version + 1, cancellation_support_request = $2, cancellation_decision = $3, cancellation_reason = $4, cancellation_decided_at = $5 where id = $1",
+          [orderId, supportRequest, decision, reason, decidedAt],
+        );
+        await tx.query(
+          "insert into audit_entries (manager, role, target, reason, created_at) values ($1, $2, $3, $4, $5)",
+          [manager.name, "refund", orderId, `customer_cancellation_declined: ${reason}`, decidedAt],
+        );
+        return {
+          order: {
+            id: orderId,
+            status: order.status,
+            version: Number(order.version) + 1,
+          },
+          cancellation: {
+            support_request: supportRequest,
+            decision,
+            reason,
+            decided_at: decidedAt.toISOString(),
+          },
+        };
+      });
+      if (typeof recorded === "number") {
+        return new Response(null, { status: recorded });
+      }
+      return Response.json(
+        {
+          outcome: "customer_cancellation_declined",
+          order: recorded.order,
+          cancellation: recorded.cancellation,
+        },
+        { status: 200 },
+      );
+    } catch {
+      return new Response(null, { status: 503 });
+    }
+  };
+
   const handleDashboardRequest = async (request: Request): Promise<Response> => {
     const url = new URL(request.url);
 
@@ -3071,6 +3193,11 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
     const orderDeliveryRecovery = url.pathname.match(/^\/managers\/orders\/([^/]+)\/delivery-recovery$/);
     if (request.method === "POST" && orderDeliveryRecovery) {
       return database ? handleDeliveryRecovery(request, decodeURIComponent(orderDeliveryRecovery[1])) : new Response(null, { status: 503 });
+    }
+
+    const orderCancellation = url.pathname.match(/^\/managers\/orders\/([^/]+)\/cancellation$/);
+    if (request.method === "POST" && orderCancellation) {
+      return database ? handleCancellation(request, decodeURIComponent(orderCancellation[1])) : new Response(null, { status: 503 });
     }
 
     const orderDetail = url.pathname.match(/^\/managers\/orders\/([^/]+)$/);
