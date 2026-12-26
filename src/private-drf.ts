@@ -3520,12 +3520,31 @@ export function createPrivateDrfHandler({
               );
               return { status: 200, outcome: "not_applicable" };
             };
-            if (
+            const matchesCharge =
               attempt &&
-              attempt.status === "invalidated" &&
               attempt.funding === "xtr" &&
               Number(attempt.payer_telegram_id) === actorId &&
-              Number(attempt.amount) === totalAmount
+              Number(attempt.amount) === totalAmount;
+            let staleDeposit = false;
+            if (
+              attempt &&
+              matchesCharge &&
+              attempt.status === "active" &&
+              attempt.subject === `deposit:${attempt.draft_id}`
+            ) {
+              const draftCutoff = await tx.query<{ expires_at: Date | string }>(
+                "select expires_at from order_drafts where id = $1",
+                [attempt.draft_id],
+              );
+              staleDeposit =
+                draftCutoff.rows.length === 0 ||
+                now().getTime() >=
+                  new Date(draftCutoff.rows[0]!.expires_at).getTime();
+            }
+            if (
+              attempt &&
+              matchesCharge &&
+              (attempt.status === "invalidated" || staleDeposit)
             ) {
               const requestId = randomUUID();
               await tx.query(
