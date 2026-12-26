@@ -1051,11 +1051,15 @@ export function createTelegramWebhookHandler({
 
     if (
       message?.chat?.type === "private" &&
-      message.text?.startsWith("/") &&
+      (message.text?.startsWith("/") ||
+        message.text?.trim() === "سفارش‌های من") &&
       message.from &&
       message.chat
     ) {
-      const command = message.text.split(/\s+/)[0];
+      const command =
+        message.text.trim() === "سفارش‌های من"
+          ? "/subscriptions"
+          : message.text.split(/\s+/)[0];
       if (command !== "/support" && command !== "/paysupport") {
         const isMember = await isMemberOfPublicChannel(message.from.id);
         if (isMember) {
