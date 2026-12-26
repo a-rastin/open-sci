@@ -639,7 +639,7 @@ const validateAnswer = (
     return { valid: value === "yes", stored: value };
   }
   if (step === "degree") {
-    return { valid: value in DEGREE_LABELS, stored: value };
+    return { valid: Object.hasOwn(DEGREE_LABELS, value), stored: value };
   }
   if (step === "study_type") {
     return { valid: (STUDY_TYPES as readonly string[]).includes(value), stored: value };
