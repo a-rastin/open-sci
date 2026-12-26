@@ -4920,7 +4920,7 @@ export function createPrivateDrfHandler({
             if (
               attempt &&
               matchesCharge &&
-              attempt.status === "invalidated"
+              attempt.status !== "active"
             ) {
               return recordCompensation();
             }
