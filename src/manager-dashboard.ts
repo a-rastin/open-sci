@@ -4724,6 +4724,286 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
     }
   };
 
+  const parseReportPeriod = (
+    request: Request,
+  ): { from: Date; to: Date; fromIso: string; toIso: string } | null => {
+    const params = new URL(request.url).searchParams;
+    const fromRaw = params.get("from");
+    const toRaw = params.get("to");
+    if (!fromRaw || !toRaw) {
+      return null;
+    }
+    const from = new Date(fromRaw);
+    const to = new Date(toRaw);
+    if (
+      Number.isNaN(from.getTime()) ||
+      Number.isNaN(to.getTime()) ||
+      from.getTime() >= to.getTime()
+    ) {
+      return null;
+    }
+    return { from, to, fromIso: from.toISOString(), toIso: to.toISOString() };
+  };
+
+  const sortAdjustments = (
+    entries: Array<{ source: string; amount: number; adjusted_at: string }>,
+  ) =>
+    [...entries].sort((left, right) =>
+      left.adjusted_at === right.adjusted_at
+        ? left.source.localeCompare(right.source)
+        : left.adjusted_at.localeCompare(right.adjusted_at),
+    );
+
+  const loadConfirmedRefundAttempts = async (from: Date, to: Date) => {
+    const rows = await database!.query<{
+      amount: number | string;
+      created_at: Date | string;
+      subject: string | null;
+      order_id: string | null;
+    }>(
+      `select ra.amount, ra.created_at,
+              (select sa.subject from payment_events pe
+                 join settlement_attempts sa on sa.id = pe.evidence->>'attempt_id'
+                where pe.telegram_charge_id = ra.telegram_charge_id limit 1) as subject,
+              rr.order_id
+         from refund_attempts ra
+         join refund_requests rr on rr.id = ra.refund_request_id
+        where ra.status = 'confirmed'
+          and ra.created_at >= $1 and ra.created_at < $2`,
+      [from, to],
+    );
+    return rows.rows.map((row) => ({
+      source:
+        row.subject?.startsWith("topup:") ||
+        (row.subject === null && row.order_id === null)
+          ? "top_up"
+          : "direct_xtr",
+      amount: Number(row.amount),
+      adjusted_at: new Date(row.created_at).toISOString(),
+    }));
+  };
+
+  const handleXtrReceiptsReport = async (request: Request): Promise<Response> => {
+    const auth = authorizeRead(request, "commerce");
+    if (auth instanceof Response) return auth;
+    if (!database) return new Response(null, { status: 503 });
+    const period = parseReportPeriod(request);
+    if (!period) return new Response(null, { status: 422 });
+    try {
+      await ensureOrderAccessSchema();
+      await ensureRefundSchema();
+      const receiptRows = await database.query<{
+        category: string;
+        total: number | string;
+      }>(
+        `select case when subject like 'topup:%' then 'top_up' else 'direct_xtr' end as category,
+                coalesce(sum(amount), 0) as total
+           from settlement_attempts
+          where status = 'settled' and funding = 'xtr'
+            and created_at >= $1 and created_at < $2
+          group by 1`,
+        [period.from, period.to],
+      );
+      let directReceipts = 0;
+      let topUpReceipts = 0;
+      for (const row of receiptRows.rows) {
+        if (row.category === "top_up") {
+          topUpReceipts = Number(row.total);
+        } else {
+          directReceipts = Number(row.total);
+        }
+      }
+      const refunds = await loadConfirmedRefundAttempts(
+        period.from,
+        period.to,
+      );
+      let directRefunds = 0;
+      let topUpRefunds = 0;
+      for (const refund of refunds) {
+        if (refund.source === "top_up") {
+          topUpRefunds += refund.amount;
+        } else {
+          directRefunds += refund.amount;
+        }
+      }
+      return Response.json({
+        outcome: "xtr_receipts_report_read",
+        from: period.fromIso,
+        to: period.toIso,
+        direct_xtr: {
+          receipts: directReceipts,
+          confirmed_refunds: directRefunds,
+          net: directReceipts - directRefunds,
+        },
+        top_ups: {
+          receipts: topUpReceipts,
+          confirmed_refunds: topUpRefunds,
+          net: topUpReceipts - topUpRefunds,
+        },
+        refund_adjustments: sortAdjustments(refunds),
+      });
+    } catch {
+      return new Response(null, { status: 503 });
+    }
+  };
+
+  const handleSalesReport = async (request: Request): Promise<Response> => {
+    const auth = authorizeRead(request, "commerce");
+    if (auth instanceof Response) return auth;
+    if (!database) return new Response(null, { status: 503 });
+    const period = parseReportPeriod(request);
+    if (!period) return new Response(null, { status: 422 });
+    try {
+      await ensureOrderAccessSchema();
+      await ensureRefundSchema();
+      const orderRows = await database.query<{
+        id: string;
+        delivered_at: Date | string;
+        direct_xtr: number | string;
+        top_up_credit: number | string;
+        promotional_credit: number | string;
+      }>(
+        `with delivered_orders as (
+           select o.id, o.draft_id, min(da.created_at) as delivered_at
+             from orders o
+             join work_items wi on wi.order_id = o.id and wi.kind = 'delivery'
+             join delivery_attempts da on da.work_id = wi.id and da.status = 'succeeded'
+            where da.created_at >= $1 and da.created_at < $2
+            group by o.id, o.draft_id
+         ),
+         order_xtr as (
+           select d.id, coalesce(sum(sa.amount), 0) as direct_xtr
+             from delivered_orders d
+             join settlement_attempts sa
+               on sa.status = 'settled' and sa.funding = 'xtr'
+              and (sa.subject = 'deposit:' || d.draft_id
+                   or sa.subject = 'final_payment:' || d.id)
+            group by d.id
+         ),
+         order_wallet as (
+           select d.id,
+                  coalesce(sum(ws.amount) filter (where wg.source = 'top_up'), 0) as top_up_credit,
+                  coalesce(sum(ws.amount) filter (where wg.source <> 'top_up'), 0) as promotional_credit
+             from delivered_orders d
+             join wallet_spends ws on ws.order_id = d.id
+             join wallet_grants wg on wg.id = ws.grant_id
+            group by d.id
+         )
+         select d.id, d.delivered_at,
+                coalesce(ox.direct_xtr, 0) as direct_xtr,
+                coalesce(ow.top_up_credit, 0) as top_up_credit,
+                coalesce(ow.promotional_credit, 0) as promotional_credit
+           from delivered_orders d
+           left join order_xtr ox on ox.id = d.id
+           left join order_wallet ow on ow.id = d.id`,
+        [period.from, period.to],
+      );
+      const revisionRows = await database.query<{
+        id: string;
+        delivered_at: Date | string;
+        direct_xtr: number | string;
+      }>(
+        `with delivered_revisions as (
+           select rr.id, min(da.created_at) as delivered_at
+             from revision_requests rr
+             join work_items wi on wi.revision_request_id = rr.id and wi.kind = 'revision_delivery'
+             join delivery_attempts da on da.work_id = wi.id and da.status = 'succeeded'
+            where da.created_at >= $1 and da.created_at < $2
+            group by rr.id
+         )
+         select dr.id, dr.delivered_at, coalesce(sum(sa.amount), 0) as direct_xtr
+           from delivered_revisions dr
+           left join settlement_attempts sa
+             on sa.status = 'settled' and sa.funding = 'xtr'
+            and sa.subject = 'paid_revision:' || dr.id
+          group by dr.id, dr.delivered_at`,
+        [period.from, period.to],
+      );
+      const sales = [
+        ...orderRows.rows.map((row) => {
+          const direct = Number(row.direct_xtr);
+          const topUp = Number(row.top_up_credit);
+          const promotional = Number(row.promotional_credit);
+          return {
+            id: row.id,
+            kind: "order",
+            delivered_at: new Date(row.delivered_at).toISOString(),
+            direct_xtr: direct,
+            top_up_credit: topUp,
+            promotional_credit: promotional,
+            total: direct + topUp + promotional,
+          };
+        }),
+        ...revisionRows.rows.map((row) => {
+          const direct = Number(row.direct_xtr);
+          return {
+            id: row.id,
+            kind: "revision_request",
+            delivered_at: new Date(row.delivered_at).toISOString(),
+            direct_xtr: direct,
+            top_up_credit: 0,
+            promotional_credit: 0,
+            total: direct,
+          };
+        }),
+      ]
+        .filter((sale) => sale.total > 0)
+        .sort((left, right) =>
+          left.delivered_at === right.delivered_at
+            ? left.id.localeCompare(right.id)
+            : left.delivered_at.localeCompare(right.delivered_at),
+        );
+      const totals = sales.reduce(
+        (accumulator, sale) => ({
+          direct_xtr: accumulator.direct_xtr + sale.direct_xtr,
+          top_up_credit: accumulator.top_up_credit + sale.top_up_credit,
+          promotional_credit:
+            accumulator.promotional_credit + sale.promotional_credit,
+          total: accumulator.total + sale.total,
+        }),
+        { direct_xtr: 0, top_up_credit: 0, promotional_credit: 0, total: 0 },
+      );
+      const confirmedRefundRows = await loadConfirmedRefundAttempts(
+        period.from,
+        period.to,
+      );
+      const walletRefundRows = await database.query<{
+        amount: number | string;
+        created_at: Date | string;
+        source: string;
+      }>(
+        `select wra.amount, wra.created_at, wg.source
+           from wallet_refund_allocations wra
+           join refund_requests rr on rr.id = wra.refund_request_id
+           join wallet_grants wg on wg.id = wra.grant_id
+          where rr.status = 'confirmed'
+            and wra.created_at >= $1 and wra.created_at < $2`,
+        [period.from, period.to],
+      );
+      const refundAdjustments = sortAdjustments([
+        ...confirmedRefundRows.filter(
+          (refund) => refund.source === "direct_xtr",
+        ),
+        ...walletRefundRows.rows.map((row) => ({
+          source:
+            row.source === "top_up" ? "top_up_credit" : "promotional_credit",
+          amount: Number(row.amount),
+          adjusted_at: new Date(row.created_at).toISOString(),
+        })),
+      ]);
+      return Response.json({
+        outcome: "sales_report_read",
+        from: period.fromIso,
+        to: period.toIso,
+        totals,
+        sales,
+        refund_adjustments: refundAdjustments,
+      });
+    } catch {
+      return new Response(null, { status: 503 });
+    }
+  };
+
   const handleDashboardRequest = async (request: Request): Promise<Response> => {
     const url = new URL(request.url);
 
@@ -4852,6 +5132,14 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
       url.pathname === "/managers/payment-reconciliation"
     ) {
       return database ? handlePaymentReconciliation(request) : new Response(null, { status: 503 });
+    }
+
+    if (request.method === "GET" && url.pathname === "/managers/reports/xtr-receipts") {
+      return database ? handleXtrReceiptsReport(request) : new Response(null, { status: 503 });
+    }
+
+    if (request.method === "GET" && url.pathname === "/managers/reports/sales") {
+      return database ? handleSalesReport(request) : new Response(null, { status: 503 });
     }
 
     return new Response(null, { status: 404 });
