@@ -3370,10 +3370,14 @@ export function createPrivateDrfHandler({
     }
 
     if (url.pathname === "/private/v1/payments/events") {
-      let body: VerifyContactBody & { payment?: Record<string, unknown> };
+      let body: VerifyContactBody & {
+        payment?: Record<string, unknown>;
+        reconciliation?: unknown;
+      };
       try {
         body = (await request.json()) as VerifyContactBody & {
           payment?: Record<string, unknown>;
+          reconciliation?: unknown;
         };
       } catch {
         return Response.json({ outcome: "invalid_request" }, { status: 422 });
@@ -3587,7 +3591,9 @@ export function createPrivateDrfHandler({
                 association.rows.length === 0 ||
                 (!withinApprovalWindow && !withinGraceWindow)
               ) {
-                return markInapplicable();
+                return body.reconciliation === true
+                  ? recordCompensation()
+                  : markInapplicable();
               }
             }
             if (attempt.subject === `topup:${attempt.id}`) {

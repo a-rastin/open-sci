@@ -1333,6 +1333,7 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
             body: JSON.stringify({
               update_id: 0,
               action: "ingest-payment-event",
+              reconciliation: true,
               kind: "successful_payment",
               actor: { telegram_id: payerId },
               chat: { id: payerId, type: "private" },
