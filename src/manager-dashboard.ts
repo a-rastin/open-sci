@@ -4,6 +4,7 @@ import type { PGlite } from "@electric-sql/pglite";
 
 import { ensurePriceCatalog, readCatalog } from "./price-catalog";
 import {
+  addOneTehranMonth,
   createPrivateDrfHandler,
   DOCX_MIME,
   MAX_SOURCE_FILE_BYTES,
@@ -2901,12 +2902,35 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
       }
 
       const resolution = String(form.get("resolution") ?? "");
-      if (resolution !== "not_delivered") {
+      if (resolution !== "not_delivered" && resolution !== "delivered") {
         return new Response(null, { status: 422 });
       }
+      let deliveredEvidence: Record<string, any> | null = null;
+      if (resolution === "delivered") {
+        try {
+          const parsed = JSON.parse(String(form.get("telegram_evidence") ?? ""));
+          const messageId = Number(parsed?.message_id);
+          const chatId = Number(parsed?.chat?.id);
+          const fileId = parsed?.document?.file_id;
+          if (
+            !parsed ||
+            typeof parsed !== "object" ||
+            !Number.isSafeInteger(messageId) ||
+            !Number.isSafeInteger(chatId) ||
+            parsed.chat?.type !== "private" ||
+            typeof fileId !== "string" ||
+            fileId.length === 0
+          ) {
+            return new Response(null, { status: 422 });
+          }
+          deliveredEvidence = parsed;
+        } catch {
+          return new Response(null, { status: 422 });
+        }
+      }
       const resolved = await database.transaction(async (tx) => {
-        const orderRows = await tx.query<{ version: number | string }>(
-          "select version from orders where id = $1 for update",
+        const orderRows = await tx.query<{ version: number | string; status: string }>(
+          "select version, status from orders where id = $1 for update",
           [orderId],
         );
         const order = orderRows.rows[0];
@@ -2923,18 +2947,56 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
         if (ambiguousWork.rows.length === 0) {
           return 409;
         }
-        await tx.query(
-          "update delivery_attempts set status = 'failed' where status in ('review', 'in_flight') and work_id in (select id from work_items where order_id = $1 and kind = 'delivery' and status in ('review', 'in_progress'))",
-          [orderId],
-        );
-        await tx.query(
-          "update work_items set status = 'failed' where order_id = $1 and kind = 'delivery' and status in ('review', 'in_progress')",
-          [orderId],
-        );
-        await tx.query(
-          "update orders set version = version + 1 where id = $1 and version = $2",
-          [orderId, expectedVersion],
-        );
+        if (deliveredEvidence) {
+          if (order.status !== "awaiting_delivery") {
+            return 409;
+          }
+          const attemptRows = await tx.query<{
+            id: string;
+            destination_chat_id: number | string;
+            archive_file_id: string;
+          }>(
+            "select id, destination_chat_id, archive_file_id from delivery_attempts where status in ('review', 'in_flight') and work_id in (select id from work_items where order_id = $1 and kind = 'delivery' and status in ('review', 'in_progress'))",
+            [orderId],
+          );
+          const attempt = attemptRows.rows[0];
+          if (!attempt) {
+            return 409;
+          }
+          if (
+            Number(deliveredEvidence.chat.id) !== Number(attempt.destination_chat_id) ||
+            deliveredEvidence.document.file_id !== attempt.archive_file_id
+          ) {
+            return 422;
+          }
+          await tx.query(
+            "update delivery_attempts set status = 'succeeded', telegram_message_id = $2, evidence = $3::jsonb where status in ('review', 'in_flight') and work_id in (select id from work_items where order_id = $1 and kind = 'delivery' and status in ('review', 'in_progress'))",
+            [orderId, Number(deliveredEvidence.message_id), JSON.stringify(deliveredEvidence)],
+          );
+          await tx.query(
+            "update work_items set status = 'completed' where order_id = $1 and kind = 'delivery' and status in ('review', 'in_progress')",
+            [orderId],
+          );
+          const deliveredAt = now();
+          const closesAt = addOneTehranMonth(deliveredAt);
+          await tx.query(
+            "update orders set status = 'delivered', version = version + 1, first_delivered_at = coalesce(first_delivered_at, $2), free_revision_closes_at = coalesce(free_revision_closes_at, $3) where id = $1 and version = $4",
+            [orderId, deliveredAt, closesAt, expectedVersion],
+          );
+        } else {
+          await tx.query(
+            "update delivery_attempts set status = 'failed' where status in ('review', 'in_flight') and work_id in (select id from work_items where order_id = $1 and kind = 'delivery' and status in ('review', 'in_progress'))",
+            [orderId],
+          );
+          await tx.query(
+            "update work_items set status = 'failed' where order_id = $1 and kind = 'delivery' and status in ('review', 'in_progress')",
+            [orderId],
+          );
+          await tx.query(
+            "update orders set version = version + 1 where id = $1 and version = $2",
+            [orderId, expectedVersion],
+          );
+        }
         await tx.query(
           "insert into audit_entries (manager, role, target, reason, created_at) values ($1, $2, $3, $4, $5)",
           [manager.name, "fulfilment", orderId, `ambiguous_delivery_resolved:${resolution}:${reason}`, now()],

@@ -1060,7 +1060,7 @@ const SCHEMA = `
   alter table refund_requests alter column order_id drop not null;
 `;
 
-const addOneTehranMonth = (instant: Date): Date => {
+export const addOneTehranMonth = (instant: Date): Date => {
   const formatter = new Intl.DateTimeFormat("en-US", {
     timeZone: "Asia/Tehran",
     year: "numeric",
