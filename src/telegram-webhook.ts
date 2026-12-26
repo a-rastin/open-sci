@@ -48,6 +48,47 @@ const formatPrices = (services: CatalogService[]): string => {
   return lines.join("\n");
 };
 
+type HistoryOrder = {
+  id: string;
+  service: string;
+  status: string;
+  quote?: {
+    total?: number;
+    deposit_amount?: number;
+    final_payment_amount?: number;
+  };
+  installments?: Array<{ kind: string; status: string; amount: number }>;
+};
+
+const orderStatusLabel = (status: string) =>
+  status === "awaiting_manager_acceptance" ? "در انتظار پذیرش مدیر" : status;
+
+const installmentStatusLabel = (status: string) =>
+  status === "settled"
+    ? "تسویه‌شده"
+    : status === "outstanding" || status === "pending"
+      ? "در انتظار پرداخت"
+      : status;
+
+const formatOrderLines = (order: HistoryOrder): string[] => {
+  const deposit = order.installments?.find((item) => item.kind === "deposit");
+  const finalPayment = order.installments?.find(
+    (item) => item.kind === "final_payment",
+  );
+  const depositAmount = deposit?.amount ?? order.quote?.deposit_amount ?? 0;
+  const finalAmount =
+    finalPayment?.amount ?? order.quote?.final_payment_amount ?? 0;
+  return [
+    `خدمت: ${SERVICE_LABELS[order.service] ?? order.service}`,
+    `مبلغ کل: ${order.quote?.total ?? 0}`,
+    `بیعانه: ${depositAmount} (${installmentStatusLabel(deposit?.status ?? "outstanding")})`,
+    `پرداخت نهایی: ${finalAmount} (${installmentStatusLabel(finalPayment?.status ?? "outstanding")})`,
+    `وضعیت: ${orderStatusLabel(order.status)}`,
+  ];
+};
+
+const EMPTY_HISTORY_TEXT = "سفارش‌های من\nهنوز سفارشی ثبت نشده است.";
+
 export function createTelegramWebhookHandler({
   webhookSecret,
   botToken,
@@ -279,7 +320,83 @@ export function createTelegramWebhookHandler({
         text: "برای دسترسی به این بخش، لطفاً شماره تماس خود را از طریق دکمه اشتراک تماس در ربات تأیید کنید.",
       });
 
+    const readOrderHistory = async (
+      chatId: number,
+      actorId: number,
+      page: number,
+    ) => {
+      let text = EMPTY_HISTORY_TEXT;
+      const rows: Array<Array<{ text: string; callback_data: string }>> = [];
+      if (privateDrfBaseUrl && workloadCredential) {
+        try {
+          const response = await fetch(
+            `${privateDrfBaseUrl}/private/v1/orders/history`,
+            {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                Authorization: `Bearer ${workloadCredential}`,
+              },
+              body: JSON.stringify({
+                action: "read-order-history",
+                actor: { telegram_id: actorId },
+                chat: { id: chatId, type: "private" },
+                page,
+              }),
+            },
+          );
+          const body = (await response.json().catch(() => null)) as {
+            outcome?: string;
+            orders?: HistoryOrder[];
+            page?: number;
+            has_next?: boolean;
+          } | null;
+          if (
+            response.ok &&
+            body?.outcome === "order_history_read" &&
+            Array.isArray(body.orders)
+          ) {
+            if (body.orders.length === 0) {
+              text = EMPTY_HISTORY_TEXT;
+            } else {
+              const lines = ["سفارش‌های من"];
+              for (const order of body.orders) {
+                lines.push("", ...formatOrderLines(order));
+                rows.push([
+                  {
+                    text: "جزئیات",
+                    callback_data: `orders:detail:${order.id}`,
+                  },
+                ]);
+              }
+              text = lines.join("\n");
+              if (body.has_next) {
+                const nextPage = (body.page ?? page) + 1;
+                rows.push([
+                  { text: "بعدی", callback_data: `orders:page:${nextPage}` },
+                ]);
+              }
+            }
+          }
+        } catch {
+          // Keep the safe empty history response.
+        }
+      }
+      return {
+        text,
+        ...(rows.length > 0 ? { reply_markup: { inline_keyboard: rows } } : {}),
+      };
+    };
+
     const sendDestination = async (chatId: number, destination: string, actorId: number) => {
+      if (destination === "orders") {
+        const response = await readOrderHistory(chatId, actorId, 1);
+        await callTelegram(botToken, "sendMessage", {
+          chat_id: chatId,
+          ...response,
+        });
+        return;
+      }
       if (destination === "wallet") {
         let text = "کیف پول";
         if (privateDrfBaseUrl && workloadCredential) {
@@ -1546,6 +1663,61 @@ export function createTelegramWebhookHandler({
                 : {}),
             });
           }
+        }
+        return new Response(null, { status: 200 });
+      }
+      if (callbackQuery.data?.startsWith("orders:")) {
+        if (!(await isMemberOfPublicChannel(actorId))) {
+          await sendJoinInstructions(chatId);
+        } else if (!(await hasActiveCustomerAssociation(actorId))) {
+          await sendVerificationInstructions(chatId);
+        } else if (callbackQuery.data.startsWith("orders:detail:")) {
+          const orderId = callbackQuery.data.slice("orders:detail:".length);
+          let text = "سفارش مورد نظر یافت نشد.";
+          if (orderId && privateDrfBaseUrl && workloadCredential) {
+            try {
+              const response = await fetch(
+                `${privateDrfBaseUrl}/private/v1/orders/history`,
+                {
+                  method: "POST",
+                  headers: {
+                    "Content-Type": "application/json",
+                    Authorization: `Bearer ${workloadCredential}`,
+                  },
+                  body: JSON.stringify({
+                    action: "read-order-detail",
+                    actor: { telegram_id: actorId },
+                    chat: { id: chatId, type: "private" },
+                    order_id: orderId,
+                  }),
+                },
+              );
+              const body = (await response.json().catch(() => null)) as {
+                outcome?: string;
+                order?: HistoryOrder;
+              } | null;
+              if (
+                response.ok &&
+                body?.outcome === "order_detail_read" &&
+                body.order
+              ) {
+                text = ["جزئیات سفارش", ...formatOrderLines(body.order)].join(
+                  "\n",
+                );
+              }
+            } catch {
+              // Keep the safe not-found response.
+            }
+          }
+          await callTelegram(botToken, "sendMessage", { chat_id: chatId, text });
+        } else if (callbackQuery.data.startsWith("orders:page:")) {
+          const page = Number(callbackQuery.data.slice("orders:page:".length));
+          const safePage = Number.isSafeInteger(page) && page > 0 ? page : 1;
+          const response = await readOrderHistory(chatId, actorId, safePage);
+          await callTelegram(botToken, "sendMessage", {
+            chat_id: chatId,
+            ...response,
+          });
         }
         return new Response(null, { status: 200 });
       }

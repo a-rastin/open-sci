@@ -44,6 +44,7 @@ type VerifyContactBody = {
   intake?: unknown;
   customer_id?: unknown;
   order_id?: unknown;
+  page?: unknown;
   referrer_telegram_id?: unknown;
   kind?: unknown;
   charge_id?: unknown;
@@ -1161,6 +1162,7 @@ export function createPrivateDrfHandler({
         url.pathname !== "/private/v1/payments/checkout" &&
         url.pathname !== "/private/v1/payments/events" &&
         url.pathname !== "/private/v1/orders/status" &&
+        url.pathname !== "/private/v1/orders/history" &&
         url.pathname !== "/private/v1/wallet" &&
         url.pathname !== "/private/v1/referrals" &&
         url.pathname !== "/private/v1/work/sweep")
@@ -3886,6 +3888,135 @@ export function createPrivateDrfHandler({
         return Response.json({ outcome: "conflict" }, { status: 409 });
       } catch {
         return Response.json({ outcome: "dependency_unavailable" }, { status: 503 });
+      }
+    }
+
+    if (url.pathname === "/private/v1/orders/history") {
+      let body: VerifyContactBody;
+      try {
+        body = (await request.json()) as VerifyContactBody;
+      } catch {
+        return Response.json({ outcome: "invalid_request" }, { status: 422 });
+      }
+      const actorId = body.actor?.telegram_id;
+      const isHistoryRead = body.action === "read-order-history";
+      const isDetailRead = body.action === "read-order-detail";
+      if (
+        typeof actorId !== "number" ||
+        !Number.isSafeInteger(actorId) ||
+        body.chat?.type !== "private" ||
+        (!isHistoryRead && !isDetailRead) ||
+        (isDetailRead &&
+          (typeof body.order_id !== "string" || body.order_id.length === 0))
+      ) {
+        return Response.json({ outcome: "invalid_request" }, { status: 422 });
+      }
+      if (body.chat?.id !== actorId) {
+        return Response.json({ outcome: "forbidden" }, { status: 403 });
+      }
+      try {
+        await ensureSchema();
+        const association = await database.query<{ customer_id: string }>(
+          "select customer_id from customer_associations where telegram_id = $1 and active = true",
+          [actorId],
+        );
+        if (association.rows.length === 0) {
+          return Response.json({ outcome: "forbidden" }, { status: 403 });
+        }
+        const customerId = association.rows[0].customer_id;
+        const loadInstallments = async (orderId: string) => {
+          const rows = await database.query<{
+            kind: string;
+            status: string;
+            amount: number | string;
+          }>(
+            "select kind, status, amount from installment_payments where order_id = $1 order by case kind when 'deposit' then 0 when 'final_payment' then 1 else 2 end, created_at, id",
+            [orderId],
+          );
+          return rows.rows.map((row) => ({
+            kind: row.kind,
+            status: row.status,
+            amount: Number(row.amount),
+          }));
+        };
+        const toOrderView = async (row: {
+          id: string;
+          service: string;
+          status: string;
+          quote: unknown;
+          created_at: Date | string;
+        }) => ({
+          id: row.id,
+          service: row.service,
+          status: row.status,
+          quote: parseJsonValue(row.quote) ?? {},
+          installments: await loadInstallments(row.id),
+          created_at: new Date(row.created_at).toISOString(),
+        });
+        if (isDetailRead) {
+          const orderRows = await database.query<{
+            id: string;
+            service: string;
+            status: string;
+            quote: unknown;
+            created_at: Date | string;
+          }>(
+            "select id, service, status, quote, created_at from orders where id = $1 and customer_id = $2",
+            [body.order_id, customerId],
+          );
+          if (orderRows.rows.length === 0) {
+            return Response.json({ outcome: "not_found" }, { status: 404 });
+          }
+          return Response.json(
+            {
+              outcome: "order_detail_read",
+              order: await toOrderView(orderRows.rows[0]),
+            },
+            { status: 200 },
+          );
+        }
+        const pageSize = 10;
+        const page =
+          typeof body.page === "number" &&
+          Number.isSafeInteger(body.page) &&
+          body.page > 0
+            ? body.page
+            : 1;
+        const countRows = await database.query<{ total: number | string }>(
+          "select count(*) as total from orders where customer_id = $1",
+          [customerId],
+        );
+        const total = Number(countRows.rows[0]?.total ?? 0);
+        const orderRows = await database.query<{
+          id: string;
+          service: string;
+          status: string;
+          quote: unknown;
+          created_at: Date | string;
+        }>(
+          "select id, service, status, quote, created_at from orders where customer_id = $1 order by created_at desc, id desc limit $2 offset $3",
+          [customerId, pageSize, (page - 1) * pageSize],
+        );
+        const orders = [];
+        for (const row of orderRows.rows) {
+          orders.push(await toOrderView(row));
+        }
+        return Response.json(
+          {
+            outcome: "order_history_read",
+            orders,
+            page,
+            page_size: pageSize,
+            total,
+            has_next: page * pageSize < total,
+          },
+          { status: 200 },
+        );
+      } catch {
+        return Response.json(
+          { outcome: "dependency_unavailable" },
+          { status: 503 },
+        );
       }
     }
 
