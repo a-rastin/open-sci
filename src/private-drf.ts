@@ -1043,6 +1043,7 @@ const SCHEMA = `
     created_at timestamptz not null default now()
   );
   alter table wallet_spends add column if not exists order_id text;
+  alter table wallet_spends add column if not exists revision_request_id text;
   create table if not exists wallet_holds (
     id text primary key,
     customer_id text not null references customers(id),
@@ -4226,11 +4227,12 @@ export function createPrivateDrfHandler({
                 }
                 for (const allocation of allocations) {
                   await tx.query(
-                    "insert into wallet_spends (id, customer_id, order_id, grant_id, amount, created_at) values ($1, $2, $3, $4, $5, $6)",
+                    "insert into wallet_spends (id, customer_id, order_id, revision_request_id, grant_id, amount, created_at) values ($1, $2, $3, $4, $5, $6, $7)",
                     [
                       randomUUID(),
                       customerId,
                       revision.order_id,
+                      revisionId,
                       allocation.grant_id,
                       allocation.amount,
                       now(),
@@ -5322,11 +5324,12 @@ export function createPrivateDrfHandler({
               );
               for (const hold of holds.rows) {
                 await tx.query(
-                  "insert into wallet_spends (id, customer_id, order_id, grant_id, amount, created_at) values ($1, $2, $3, $4, $5, $6)",
+                  "insert into wallet_spends (id, customer_id, order_id, revision_request_id, grant_id, amount, created_at) values ($1, $2, $3, $4, $5, $6, $7)",
                   [
                     randomUUID(),
                     attempt.customer_id,
                     revision.order_id,
+                    revisionId,
                     hold.grant_id,
                     Number(hold.amount),
                     now(),

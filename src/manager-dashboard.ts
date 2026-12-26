@@ -207,6 +207,7 @@ const ORDER_ACCESS_SCHEMA = `
   );
   alter table work_items add column if not exists order_id text;
   alter table work_items add column if not exists revision_request_id text;
+  alter table wallet_spends add column if not exists revision_request_id text;
   create table if not exists order_files (
     id text primary key,
     order_id text not null,
@@ -4894,7 +4895,7 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
                   coalesce(sum(ws.amount) filter (where wg.source = 'top_up'), 0) as top_up_credit,
                   coalesce(sum(ws.amount) filter (where wg.source <> 'top_up'), 0) as promotional_credit
              from delivered_orders d
-             join wallet_spends ws on ws.order_id = d.id
+             join wallet_spends ws on ws.order_id = d.id and ws.revision_request_id is null
              join wallet_grants wg on wg.id = ws.grant_id
             group by d.id
          )
@@ -4911,6 +4912,8 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
         id: string;
         delivered_at: Date | string;
         direct_xtr: number | string;
+        top_up_credit: number | string;
+        promotional_credit: number | string;
       }>(
         `with delivered_revisions as (
            select rr.id, min(da.created_at) as delivered_at
@@ -4919,8 +4922,19 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
              join delivery_attempts da on da.work_id = wi.id and da.status = 'succeeded'
             where da.created_at >= $1 and da.created_at < $2
             group by rr.id
+         ),
+         revision_wallet as (
+           select ws.revision_request_id as id,
+                  coalesce(sum(ws.amount) filter (where wg.source = 'top_up'), 0) as top_up_credit,
+                  coalesce(sum(ws.amount) filter (where wg.source <> 'top_up'), 0) as promotional_credit
+             from delivered_revisions dr
+             join wallet_spends ws on ws.revision_request_id = dr.id
+             join wallet_grants wg on wg.id = ws.grant_id
+            group by ws.revision_request_id
          )
-         select dr.id, dr.delivered_at, coalesce(sum(sa.amount), 0) as direct_xtr
+         select dr.id, dr.delivered_at, coalesce(sum(sa.amount), 0) as direct_xtr,
+                coalesce(max(rw.top_up_credit), 0) as top_up_credit,
+                coalesce(max(rw.promotional_credit), 0) as promotional_credit
            from delivered_revisions dr
            left join settlement_attempts sa
              on sa.status = 'settled' and sa.funding = 'xtr'
@@ -4931,6 +4945,7 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
                  and pe.kind = 'successful_payment'
                  and pe.outcome = 'settled'
             )
+           left join revision_wallet rw on rw.id = dr.id
           group by dr.id, dr.delivered_at`,
         [period.from, period.to],
       );
@@ -4951,14 +4966,16 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
         }),
         ...revisionRows.rows.map((row) => {
           const direct = Number(row.direct_xtr);
+          const topUp = Number(row.top_up_credit);
+          const promotional = Number(row.promotional_credit);
           return {
             id: row.id,
             kind: "revision_request",
             delivered_at: new Date(row.delivered_at).toISOString(),
             direct_xtr: direct,
-            top_up_credit: 0,
-            promotional_credit: 0,
-            total: direct,
+            top_up_credit: topUp,
+            promotional_credit: promotional,
+            total: direct + topUp + promotional,
           };
         }),
       ]
