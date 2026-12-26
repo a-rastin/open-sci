@@ -3979,6 +3979,12 @@ export function createPrivateDrfHandler({
           installments: await loadInstallments(row.id),
           created_at: new Date(row.created_at).toISOString(),
         });
+        const confirmedOrderFilter = `customer_id = $1 and exists (
+          select 1 from installment_payments
+          where installment_payments.order_id = orders.id
+            and installment_payments.kind = 'deposit'
+            and installment_payments.status = 'settled'
+        )`;
         if (isDetailRead) {
           const orderRows = await database.query<{
             id: string;
@@ -3987,8 +3993,8 @@ export function createPrivateDrfHandler({
             quote: unknown;
             created_at: Date | string;
           }>(
-            "select id, service, status, quote, created_at from orders where id = $1 and customer_id = $2",
-            [body.order_id, customerId],
+            `select id, service, status, quote, created_at from orders where id = $2 and ${confirmedOrderFilter}`,
+            [customerId, body.order_id],
           );
           if (orderRows.rows.length === 0) {
             return Response.json({ outcome: "not_found" }, { status: 404 });
@@ -4008,12 +4014,6 @@ export function createPrivateDrfHandler({
           body.page > 0
             ? body.page
             : 1;
-        const confirmedOrderFilter = `customer_id = $1 and exists (
-          select 1 from installment_payments
-          where installment_payments.order_id = orders.id
-            and installment_payments.kind = 'deposit'
-            and installment_payments.status = 'settled'
-        )`;
         const countRows = await database.query<{ total: number | string }>(
           `select count(*) as total from orders where ${confirmedOrderFilter}`,
           [customerId],
