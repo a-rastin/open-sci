@@ -253,6 +253,14 @@ const ORDER_ACCESS_SCHEMA = `
   alter table revision_requests add column if not exists payment_status text not null default 'unpaid';
   alter table revision_requests add column if not exists confirmed_at timestamptz;
   alter table revision_requests add column if not exists due_at timestamptz;
+  create table if not exists revision_files (
+    id text primary key,
+    revision_request_id text not null references revision_requests(id),
+    content_type text not null,
+    byte_length integer not null,
+    telegram_file_id text not null,
+    created_at timestamptz not null default now()
+  );
 `;
 
 const DELIVERABLE_PACKAGES: Record<string, { packageName: string; members: string[] }> = {
@@ -1081,8 +1089,11 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
         payment_status: string;
         confirmed_at: Date | string | null;
         due_at: Date | string | null;
+        file_id: string | null;
+        file_content_type: string | null;
+        file_byte_length: number | string | null;
       }>(
-        "select id, order_id, status, content, content_version, submitted_at, kind, fee_stars, payment_status, confirmed_at, due_at from revision_requests where order_id = $1 order by submitted_at, id",
+        "select rr.id, rr.order_id, rr.status, rr.content, rr.content_version, rr.submitted_at, rr.kind, rr.fee_stars, rr.payment_status, rr.confirmed_at, rr.due_at, rf.id as file_id, rf.content_type as file_content_type, rf.byte_length as file_byte_length from revision_requests rr left join revision_files rf on rf.revision_request_id = rr.id where rr.order_id = $1 order by rr.submitted_at, rr.id",
         [orderId],
       );
       await database.query(
@@ -1156,6 +1167,15 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
               revision.due_at == null
                 ? null
                 : new Date(revision.due_at).toISOString(),
+            ...(revision.file_id != null
+              ? {
+                  file: {
+                    id: revision.file_id,
+                    content_type: revision.file_content_type,
+                    byte_length: Number(revision.file_byte_length),
+                  },
+                }
+              : {}),
           })),
           cancellation: order.cancellation_decision
             ? {
@@ -1602,17 +1622,23 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
     if (file) {
       return new Response(file.content, { status: 200 });
     }
-    if (!database || owner !== "orderId") {
+    if (!database) {
       return new Response(null, { status: 404 });
     }
 
     try {
       await ensureOrderAccessSchema();
-      const fileRows = await database.query<{
-        id: string;
-        content_type: string;
-        telegram_file_id: string;
-      }>("select id, content_type, telegram_file_id from order_files where id = $1 and order_id = $2", [fileId, ownerId]);
+      const fileRows = owner === "orderId"
+        ? await database.query<{
+            id: string;
+            content_type: string;
+            telegram_file_id: string;
+          }>("select id, content_type, telegram_file_id from order_files where id = $1 and order_id = $2", [fileId, ownerId])
+        : await database.query<{
+            id: string;
+            content_type: string;
+            telegram_file_id: string;
+          }>("select id, content_type, telegram_file_id from revision_files where id = $1 and revision_request_id = $2", [fileId, ownerId]);
       const fileRecord = fileRows.rows[0];
       if (!fileRecord) {
         return new Response(null, { status: 404 });
@@ -1648,7 +1674,13 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
       const bytes = await download.arrayBuffer();
       await database.query(
         "insert into audit_entries (manager, role, target, reason, created_at) values ($1, $2, $3, $4, $5)",
-        [manager.name, "fulfilment", `${ownerId}:${fileId}`, "order_file_access", now()],
+        [
+          manager.name,
+          "fulfilment",
+          `${ownerId}:${fileId}`,
+          owner === "orderId" ? "order_file_access" : "revision_file_access",
+          now(),
+        ],
       );
       return new Response(bytes, {
         status: 200,

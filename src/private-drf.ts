@@ -1105,6 +1105,14 @@ const SCHEMA = `
   alter table revision_requests add column if not exists due_at timestamptz;
   create unique index if not exists revision_requests_open_unique on revision_requests(order_id) where status = 'open';
   create unique index if not exists revision_requests_free_unique on revision_requests(order_id) where kind = 'free' and status not in ('declined', 'withdrawn');
+  create table if not exists revision_files (
+    id text primary key,
+    revision_request_id text not null references revision_requests(id),
+    content_type text not null,
+    byte_length integer not null,
+    telegram_file_id text not null,
+    created_at timestamptz not null default now()
+  );
 `;
 
 export const addOneTehranMonth = (instant: Date): Date => {
@@ -5277,22 +5285,47 @@ export function createPrivateDrfHandler({
     }
 
     if (url.pathname === "/private/v1/revision-requests") {
-      let body: VerifyContactBody & { content?: unknown };
+      let body: VerifyContactBody & {
+        content?: unknown;
+        revision_request_id?: unknown;
+        content_version?: unknown;
+      };
       try {
-        body = (await request.json()) as VerifyContactBody & { content?: unknown };
+        body = (await request.json()) as typeof body;
       } catch {
         return Response.json({ outcome: "invalid_request" }, { status: 422 });
       }
       const actorId = body.actor?.telegram_id;
+      const isSubmit = body.action === "submit-revision-request";
+      const isEdit = body.action === "edit-revision-request";
+      const hasFile = body.file !== undefined && body.file !== null;
+      const fileId =
+        hasFile &&
+        typeof body.file === "object" &&
+        typeof body.file.file_id === "string" &&
+        body.file.file_id.length > 0
+          ? body.file.file_id
+          : null;
+      const hasContentField = body.content !== undefined;
+      const contentText = typeof body.content === "string" ? body.content : "";
       if (
-        body.action !== "submit-revision-request" ||
+        (!isSubmit && !isEdit) ||
         typeof actorId !== "number" ||
         !Number.isSafeInteger(actorId) ||
         body.chat?.type !== "private" ||
-        typeof body.order_id !== "string" ||
-        body.order_id.length === 0 ||
-        typeof body.content !== "string" ||
-        body.content.trim().length === 0
+        (hasFile && fileId === null) ||
+        (hasContentField && typeof body.content !== "string") ||
+        (isSubmit &&
+          (typeof body.order_id !== "string" ||
+            body.order_id.length === 0 ||
+            (contentText.trim().length === 0 && !hasFile))) ||
+        (isEdit &&
+          (typeof body.revision_request_id !== "string" ||
+            body.revision_request_id.length === 0 ||
+            typeof body.content_version !== "number" ||
+            !Number.isSafeInteger(body.content_version) ||
+            body.content_version < 1 ||
+            (contentText.trim().length === 0 && !hasFile)))
       ) {
         return Response.json({ outcome: "invalid_request" }, { status: 422 });
       }
@@ -5309,48 +5342,165 @@ export function createPrivateDrfHandler({
           return Response.json({ outcome: "forbidden" }, { status: 403 });
         }
         const customerId = association.rows[0].customer_id;
+        let validatedFile: { contentType: string; byteLength: number } | null =
+          null;
+        if (hasFile) {
+          if (!botToken) {
+            return Response.json(
+              { outcome: "dependency_unavailable" },
+              { status: 503 },
+            );
+          }
+          let downloaded: { bytes: Uint8Array; declaredSize: unknown };
+          try {
+            downloaded = await downloadTelegramFile(
+              botToken,
+              fileId as string,
+            );
+          } catch {
+            return Response.json(
+              { outcome: "dependency_unavailable" },
+              { status: 503 },
+            );
+          }
+          const contentType = validateSourceFile(downloaded.bytes, [
+            body.file?.file_size,
+            downloaded.declaredSize,
+          ]);
+          if (contentType !== DOCX_MIME) {
+            return Response.json(
+              { outcome: "invalid_request" },
+              { status: 422 },
+            );
+          }
+          validatedFile = {
+            contentType,
+            byteLength: downloaded.bytes.byteLength,
+          };
+        }
         const result = await database.transaction(async (tx) => {
+          if (isSubmit) {
+            const rows = await tx.query<{
+              id: string;
+              service: string;
+              first_delivered_at: Date | string | null;
+              free_revision_closes_at: Date | string | null;
+            }>(
+              "select id, service, first_delivered_at, free_revision_closes_at from orders where id = $1 and customer_id = $2 for update",
+              [body.order_id as string, customerId],
+            );
+            const order = rows.rows[0];
+            if (!order) {
+              return { status: 404, outcome: "not_found" as const };
+            }
+            if (!order.first_delivered_at) {
+              return { status: 409, outcome: "order_not_delivered" as const };
+            }
+            const openRequest = await tx.query(
+              "select 1 from revision_requests where order_id = $1 and status = 'open' limit 1",
+              [order.id],
+            );
+            if (openRequest.rows.length > 0) {
+              return { status: 409, outcome: "conflict" as const };
+            }
+            const submittedAt = now();
+            const deliveredAt = new Date(order.first_delivered_at);
+            const closesAt = order.free_revision_closes_at
+              ? new Date(order.free_revision_closes_at)
+              : addOneTehranMonth(deliveredAt);
+            const usedFree = await tx.query(
+              "select 1 from revision_requests where order_id = $1 and kind = 'free' and status not in ('declined', 'withdrawn') limit 1",
+              [order.id],
+            );
+            const freeEligible =
+              usedFree.rows.length === 0 &&
+              submittedAt.getTime() >= deliveredAt.getTime() &&
+              submittedAt.getTime() < closesAt.getTime();
+            const kind = freeEligible ? "free" : "paid";
+            const feeStars = freeEligible
+              ? 0
+              : (REVISION_SERVICE_FEES[order.service] ?? 0);
+            const revisionId = randomUUID();
+            const inserted = await tx.query<{
+              id: string;
+              order_id: string;
+              status: string;
+              content: string;
+              content_version: number | string;
+              submitted_at: Date | string;
+              kind: string;
+              fee_stars: number | string;
+            }>(
+              "insert into revision_requests (id, order_id, status, content, content_version, submitted_at, kind, fee_stars) values ($1, $2, 'open', $3, 1, $4, $5, $6) returning id, order_id, status, content, content_version, submitted_at, kind, fee_stars",
+              [revisionId, order.id, contentText, submittedAt, kind, feeStars],
+            );
+            const revision = inserted.rows[0];
+            let fileView: {
+              id: string;
+              content_type: string;
+              byte_length: number;
+            } | null = null;
+            if (validatedFile) {
+              const fileRecordId = randomUUID();
+              await tx.query(
+                "insert into revision_files (id, revision_request_id, content_type, byte_length, telegram_file_id) values ($1, $2, $3, $4, $5)",
+                [
+                  fileRecordId,
+                  revisionId,
+                  validatedFile.contentType,
+                  validatedFile.byteLength,
+                  fileId,
+                ],
+              );
+              fileView = {
+                id: fileRecordId,
+                content_type: validatedFile.contentType,
+                byte_length: validatedFile.byteLength,
+              };
+            }
+            return {
+              status: 200,
+              outcome: "revision_request_submitted" as const,
+              revision_request: {
+                id: revision.id,
+                order_id: revision.order_id,
+                status: revision.status,
+                content: revision.content,
+                content_version: Number(revision.content_version),
+                submitted_at: new Date(revision.submitted_at).toISOString(),
+                kind: revision.kind,
+                fee_stars: Number(revision.fee_stars),
+                ...(fileView ? { file: fileView } : {}),
+              },
+            };
+          }
           const rows = await tx.query<{
             id: string;
-            service: string;
-            first_delivered_at: Date | string | null;
-            free_revision_closes_at: Date | string | null;
+            order_id: string;
+            status: string;
+            content_version: number | string;
+            submitted_at: Date | string;
+            kind: string;
+            fee_stars: number | string;
+            payment_status: string;
+            confirmed_at: Date | string | null;
+            due_at: Date | string | null;
+            customer_id: string;
           }>(
-            "select id, service, first_delivered_at, free_revision_closes_at from orders where id = $1 and customer_id = $2 for update",
-            [body.order_id, customerId],
+            "select rr.id, rr.order_id, rr.status, rr.content_version, rr.submitted_at, rr.kind, rr.fee_stars, rr.payment_status, rr.confirmed_at, rr.due_at, o.customer_id from revision_requests rr join orders o on o.id = rr.order_id where rr.id = $1 for update of rr",
+            [body.revision_request_id as string],
           );
-          const order = rows.rows[0];
-          if (!order) {
+          const revision = rows.rows[0];
+          if (!revision || revision.customer_id !== customerId) {
             return { status: 404, outcome: "not_found" as const };
           }
-          if (!order.first_delivered_at) {
-            return { status: 409, outcome: "order_not_delivered" as const };
-          }
-          const openRequest = await tx.query(
-            "select 1 from revision_requests where order_id = $1 and status = 'open' limit 1",
-            [order.id],
-          );
-          if (openRequest.rows.length > 0) {
+          if (revision.status !== "open") {
             return { status: 409, outcome: "conflict" as const };
           }
-          const submittedAt = now();
-          const deliveredAt = new Date(order.first_delivered_at);
-          const closesAt = order.free_revision_closes_at
-            ? new Date(order.free_revision_closes_at)
-            : addOneTehranMonth(deliveredAt);
-          const usedFree = await tx.query(
-            "select 1 from revision_requests where order_id = $1 and kind = 'free' and status not in ('declined', 'withdrawn') limit 1",
-            [order.id],
-          );
-          const freeEligible =
-            usedFree.rows.length === 0 &&
-            submittedAt.getTime() >= deliveredAt.getTime() &&
-            submittedAt.getTime() < closesAt.getTime();
-          const kind = freeEligible ? "free" : "paid";
-          const feeStars = freeEligible
-            ? 0
-            : (REVISION_SERVICE_FEES[order.service] ?? 0);
-          const inserted = await tx.query<{
+          if (Number(revision.content_version) !== body.content_version) {
+            return { status: 409, outcome: "stale_version" as const };
+          }
+          const updated = await tx.query<{
             id: string;
             order_id: string;
             status: string;
@@ -5359,23 +5509,77 @@ export function createPrivateDrfHandler({
             submitted_at: Date | string;
             kind: string;
             fee_stars: number | string;
+            payment_status: string;
+            confirmed_at: Date | string | null;
+            due_at: Date | string | null;
           }>(
-            "insert into revision_requests (id, order_id, status, content, content_version, submitted_at, kind, fee_stars) values ($1, $2, 'open', $3, 1, $4, $5, $6) returning id, order_id, status, content, content_version, submitted_at, kind, fee_stars",
-            [randomUUID(), order.id, body.content, submittedAt, kind, feeStars],
+            "update revision_requests set content = $2, content_version = content_version + 1, reviewed_content_version = null where id = $1 returning id, order_id, status, content, content_version, submitted_at, kind, fee_stars, payment_status, confirmed_at, due_at",
+            [revision.id, contentText],
           );
-          const revision = inserted.rows[0];
+          const edited = updated.rows[0];
+          await tx.query(
+            "delete from revision_files where revision_request_id = $1",
+            [revision.id],
+          );
+          let fileView: {
+            id: string;
+            content_type: string;
+            byte_length: number;
+          } | null = null;
+          if (validatedFile) {
+            const fileRecordId = randomUUID();
+            await tx.query(
+              "insert into revision_files (id, revision_request_id, content_type, byte_length, telegram_file_id) values ($1, $2, $3, $4, $5)",
+              [
+                fileRecordId,
+                revision.id,
+                validatedFile.contentType,
+                validatedFile.byteLength,
+                fileId,
+              ],
+            );
+            fileView = {
+              id: fileRecordId,
+              content_type: validatedFile.contentType,
+              byte_length: validatedFile.byteLength,
+            };
+          }
+          const attempts = await tx.query<{ id: string }>(
+            "select id from settlement_attempts where subject = $1 and status = 'active' for update",
+            [`paid_revision:${revision.id}`],
+          );
+          for (const attempt of attempts.rows) {
+            await tx.query(
+              "update wallet_holds set status = 'released' where attempt_id = $1 and status = 'active'",
+              [attempt.id],
+            );
+            await tx.query(
+              "update settlement_attempts set status = 'invalidated' where id = $1",
+              [attempt.id],
+            );
+          }
           return {
             status: 200,
-            outcome: "revision_request_submitted" as const,
+            outcome: "revision_request_edited" as const,
             revision_request: {
-              id: revision.id,
-              order_id: revision.order_id,
-              status: revision.status,
-              content: revision.content,
-              content_version: Number(revision.content_version),
-              submitted_at: new Date(revision.submitted_at).toISOString(),
-              kind: revision.kind,
-              fee_stars: Number(revision.fee_stars),
+              id: edited.id,
+              order_id: edited.order_id,
+              status: edited.status,
+              content: edited.content,
+              content_version: Number(edited.content_version),
+              submitted_at: new Date(edited.submitted_at).toISOString(),
+              kind: edited.kind,
+              fee_stars: Number(edited.fee_stars),
+              payment_status: edited.payment_status,
+              confirmed_at:
+                edited.confirmed_at == null
+                  ? null
+                  : new Date(edited.confirmed_at).toISOString(),
+              due_at:
+                edited.due_at == null
+                  ? null
+                  : new Date(edited.due_at).toISOString(),
+              ...(fileView ? { file: fileView } : {}),
             },
           };
         });
@@ -5457,8 +5661,11 @@ export function createPrivateDrfHandler({
             payment_status: string;
             confirmed_at: Date | string | null;
             due_at: Date | string | null;
+            file_id: string | null;
+            file_content_type: string | null;
+            file_byte_length: number | string | null;
           }>(
-            "select id, order_id, status, content, content_version, submitted_at, kind, fee_stars, payment_status, confirmed_at, due_at from revision_requests where order_id = $1 order by submitted_at, id",
+            "select rr.id, rr.order_id, rr.status, rr.content, rr.content_version, rr.submitted_at, rr.kind, rr.fee_stars, rr.payment_status, rr.confirmed_at, rr.due_at, rf.id as file_id, rf.content_type as file_content_type, rf.byte_length as file_byte_length from revision_requests rr left join revision_files rf on rf.revision_request_id = rr.id where rr.order_id = $1 order by rr.submitted_at, rr.id",
             [orderId],
           );
           return rows.rows.map((row) => ({
@@ -5479,6 +5686,15 @@ export function createPrivateDrfHandler({
               row.due_at == null
                 ? null
                 : new Date(row.due_at).toISOString(),
+            ...(row.file_id != null
+              ? {
+                  file: {
+                    id: row.file_id,
+                    content_type: row.file_content_type,
+                    byte_length: Number(row.file_byte_length),
+                  },
+                }
+              : {}),
           }));
         };
         const toOrderView = async (row: {
