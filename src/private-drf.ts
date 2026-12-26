@@ -1677,7 +1677,7 @@ export function createPrivateDrfHandler({
               { status: 503 },
             );
           }
-          if (!response.ok || !result?.ok) {
+          if (result?.ok === false) {
             await database.query(
               "update work_items set status = 'failed' where id = $1 and status = 'in_progress' returning id",
               [body.work_id],
@@ -1689,6 +1689,20 @@ export function createPrivateDrfHandler({
             return Response.json(
               { outcome: "delivery_failed" },
               { status: 502 },
+            );
+          }
+          if (!response.ok || result?.ok !== true) {
+            await database.query(
+              "update work_items set status = 'review' where id = $1 and status = 'in_progress' returning id",
+              [body.work_id],
+            );
+            await database.query(
+              "update delivery_attempts set status = 'review' where id = $1 and status = 'in_flight' returning id",
+              [attemptId],
+            );
+            return Response.json(
+              { outcome: "delivery_review" },
+              { status: 503 },
             );
           }
           if (
