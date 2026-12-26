@@ -987,6 +987,18 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
         content_type: string;
         byte_length: number;
       }>("select id, content_type, byte_length from order_files where order_id = $1 order by created_at, id", [orderId]);
+      const attemptRows = await database.query<{
+        id: string;
+        work_id: string;
+        destination_chat_id: number | string;
+        archive_file_id: string;
+        status: string;
+        telegram_message_id: number | string | null;
+        created_at: Date | string;
+      }>(
+        "select da.id, da.work_id, da.destination_chat_id, da.archive_file_id, da.status, da.telegram_message_id, da.created_at from delivery_attempts da join work_items wi on wi.id = da.work_id where wi.order_id = $1 order by da.created_at, da.id",
+        [orderId],
+      );
       await database.query(
         "insert into audit_entries (manager, role, target, reason, created_at) values ($1, $2, $3, $4, $5)",
         [manager.name, "fulfilment", orderId, "order_detail_read", now()],
@@ -1011,6 +1023,18 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
             id: file.id,
             content_type: file.content_type,
             byte_length: Number(file.byte_length),
+          })),
+          delivery_attempts: attemptRows.rows.map((attempt) => ({
+            id: attempt.id,
+            work_id: attempt.work_id,
+            destination_chat_id: Number(attempt.destination_chat_id),
+            archive_file_id: attempt.archive_file_id,
+            status: attempt.status,
+            telegram_message_id:
+              attempt.telegram_message_id == null
+                ? null
+                : Number(attempt.telegram_message_id),
+            created_at: new Date(attempt.created_at).toISOString(),
           })),
         },
       });
@@ -2628,6 +2652,304 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
     }
   };
 
+  const handleDeliveryRecovery = async (request: Request, orderId: string): Promise<Response> => {
+    const token = readCookie(request, "manager_session");
+    const session = token ? sessions.get(token) : undefined;
+    const currentTime = now().getTime();
+    if (
+      session &&
+      (currentTime - session.lastActivityAt >= IDLE_TIMEOUT_MS || currentTime - session.signedInAt >= ABSOLUTE_TIMEOUT_MS)
+    ) {
+      if (token) sessions.delete(token);
+      return new Response(null, { status: 401 });
+    }
+    const manager = session ? managers.find((candidate) => candidate.name === session.name) : undefined;
+    if (!manager) {
+      return new Response(null, { status: 401 });
+    }
+    session.lastActivityAt = currentTime;
+
+    const csrfCookie = readCookie(request, "manager_csrf");
+    const csrfHeader = request.headers.get("x-csrf-token");
+    if (!csrfCookie || !csrfHeader || !safeEqual(csrfCookie, csrfHeader)) {
+      return new Response(null, { status: 403 });
+    }
+
+    if (!manager.permissions?.includes("fulfilment")) {
+      return new Response(null, { status: 403 });
+    }
+    if (!database) {
+      return new Response(null, { status: 503 });
+    }
+
+    let form: FormData;
+    try {
+      form = await request.formData();
+    } catch {
+      return new Response(null, { status: 400 });
+    }
+    const action = String(form.get("action") ?? "");
+    const rawVersion = String(form.get("version") ?? "");
+    const expectedVersion = /^[1-9]\d*$/.test(rawVersion) ? Number(rawVersion) : Number.NaN;
+    const reason = String(form.get("reason") ?? "").trim();
+    const totp = String(form.get("totp") ?? "");
+    if (
+      !["retry", "repair-archive", "resolve-ambiguous"].includes(action) ||
+      !Number.isSafeInteger(expectedVersion) ||
+      reason.length === 0
+    ) {
+      return new Response(null, { status: 422 });
+    }
+    if (!safeEqual(totp, generateTotp(manager.totpSecret, currentTime))) {
+      return new Response(null, { status: 403 });
+    }
+
+    try {
+      await ensureOrderAccessSchema();
+      if (action === "repair-archive") {
+        const fileValue = form.get("file");
+        if (!fileValue || typeof fileValue === "string") {
+          return new Response(null, { status: 422 });
+        }
+        let bytes: Uint8Array;
+        try {
+          bytes = new Uint8Array(await (fileValue as Blob).arrayBuffer());
+        } catch {
+          return new Response(null, { status: 422 });
+        }
+        const targetRows = await database.query<{
+          status: string;
+          version: number | string;
+          selected_deliverable_version: number | string | null;
+          package_name: string | null;
+          checksum_sha256: string | null;
+        }>(
+          "select o.status, o.version, o.selected_deliverable_version, d.package_name, d.checksum_sha256 from orders o left join deliverables d on d.order_id = o.id and d.version = o.selected_deliverable_version where o.id = $1",
+          [orderId],
+        );
+        const target = targetRows.rows[0];
+        if (!target) {
+          return new Response(null, { status: 404 });
+        }
+        if (Number(target.version) !== expectedVersion) {
+          return new Response(null, { status: 409 });
+        }
+        if (
+          target.selected_deliverable_version == null ||
+          !target.package_name ||
+          !target.checksum_sha256
+        ) {
+          return new Response(null, { status: 422 });
+        }
+        const checksum = createHash("sha256").update(bytes).digest("hex");
+        if (checksum !== target.checksum_sha256) {
+          return new Response(null, { status: 422 });
+        }
+        if (!botToken || typeof archiveChatId !== "number") {
+          return new Response(null, { status: 503 });
+        }
+        const uploadForm = new FormData();
+        uploadForm.append("chat_id", String(archiveChatId));
+        uploadForm.append(
+          "document",
+          new Blob([new Uint8Array(bytes)], { type: "application/zip" }),
+          target.package_name,
+        );
+        let uploadResponse: Response;
+        try {
+          uploadResponse = await fetch(
+            `https://api.telegram.org/bot${botToken}/sendDocument`,
+            { method: "POST", body: uploadForm },
+          );
+        } catch {
+          return new Response(null, { status: 503 });
+        }
+        let uploadResult: {
+          ok?: boolean;
+          result?: {
+            message_id?: unknown;
+            chat?: { id?: unknown };
+            document?: { file_id?: unknown };
+          };
+        } | null = null;
+        try {
+          uploadResult = (await uploadResponse.json()) as typeof uploadResult;
+        } catch {
+          uploadResult = null;
+        }
+        const messageId = Number(uploadResult?.result?.message_id);
+        const chatId = Number(uploadResult?.result?.chat?.id);
+        const fileId = uploadResult?.result?.document?.file_id;
+        if (
+          !uploadResponse.ok ||
+          uploadResult?.ok !== true ||
+          !Number.isSafeInteger(messageId) ||
+          chatId !== archiveChatId ||
+          typeof fileId !== "string" ||
+          fileId.length === 0
+        ) {
+          return new Response(null, { status: 503 });
+        }
+        const selectedVersion = Number(target.selected_deliverable_version);
+        const repaired = await database.transaction(async (tx) => {
+          const locked = await tx.query<{ version: number | string }>(
+            "select version from orders where id = $1 for update",
+            [orderId],
+          );
+          const current = locked.rows[0];
+          if (!current) {
+            return 404;
+          }
+          if (Number(current.version) !== expectedVersion) {
+            return 409;
+          }
+          await tx.query(
+            "update deliverables set archive_file_id = $3, archive_message_id = $4, archive_chat_id = $5 where order_id = $1 and version = $2",
+            [orderId, selectedVersion, fileId, messageId, chatId],
+          );
+          await tx.query(
+            "update orders set version = version + 1 where id = $1 and version = $2",
+            [orderId, expectedVersion],
+          );
+          await tx.query(
+            "insert into audit_entries (manager, role, target, reason, created_at) values ($1, $2, $3, $4, $5)",
+            [manager.name, "fulfilment", orderId, `deliverable_repaired:${target.package_name}:v${selectedVersion}:${reason}`, now()],
+          );
+          return 200;
+        });
+        if (repaired !== 200) {
+          return new Response(null, { status: repaired });
+        }
+        return Response.json({ outcome: "deliverable_repaired" }, { status: 200 });
+      }
+
+      if (action === "retry") {
+        const scheduled = await database.transaction(async (tx) => {
+          const orderRows = await tx.query<{
+            status: string;
+            version: number | string;
+            customer_id: string;
+            selected_deliverable_version: number | string | null;
+          }>(
+            "select status, version, customer_id, selected_deliverable_version from orders where id = $1 for update",
+            [orderId],
+          );
+          const order = orderRows.rows[0];
+          if (!order) {
+            return { status: 404, workId: "" };
+          }
+          if (Number(order.version) !== expectedVersion) {
+            return { status: 409, workId: "" };
+          }
+          if (order.status !== "awaiting_delivery" || order.selected_deliverable_version == null) {
+            return { status: 409, workId: "" };
+          }
+          const installmentRows = await tx.query<{ kind: string; status: string }>(
+            "select kind, status from installment_payments where order_id = $1",
+            [orderId],
+          );
+          const settledKinds = new Set(
+            installmentRows.rows.filter((row) => row.status === "settled").map((row) => row.kind),
+          );
+          if (!settledKinds.has("deposit") || !settledKinds.has("final_payment")) {
+            return { status: 409, workId: "" };
+          }
+          const deliverableRows = await tx.query<{ id: string }>(
+            "select id from deliverables where order_id = $1 and version = $2 and archive_file_id is not null",
+            [orderId, order.selected_deliverable_version],
+          );
+          if (deliverableRows.rows.length === 0) {
+            return { status: 409, workId: "" };
+          }
+          const associationRows = await tx.query<{ telegram_id: number | string }>(
+            "select telegram_id from customer_associations where customer_id = $1 and active = true limit 1",
+            [order.customer_id],
+          );
+          const destination = Number(associationRows.rows[0]?.telegram_id);
+          if (!Number.isSafeInteger(destination)) {
+            return { status: 409, workId: "" };
+          }
+          const blockingRows = await tx.query<{ id: string }>(
+            "select id from work_items where order_id = $1 and kind = 'delivery' and status in ('pending', 'in_progress', 'review') limit 1",
+            [orderId],
+          );
+          if (blockingRows.rows.length > 0) {
+            return { status: 409, workId: "" };
+          }
+          const workId = randomUUID();
+          await tx.query(
+            "insert into work_items (id, kind, customer_id, order_id) values ($1, 'delivery', $2, $3)",
+            [workId, order.customer_id, orderId],
+          );
+          await tx.query(
+            "update orders set version = version + 1 where id = $1 and version = $2",
+            [orderId, expectedVersion],
+          );
+          await tx.query(
+            "insert into audit_entries (manager, role, target, reason, created_at) values ($1, $2, $3, $4, $5)",
+            [manager.name, "fulfilment", orderId, `delivery_retry_scheduled:${reason}`, now()],
+          );
+          return { status: 200, workId };
+        });
+        if (scheduled.status !== 200) {
+          return new Response(null, { status: scheduled.status });
+        }
+        return Response.json(
+          { outcome: "delivery_retry_scheduled", work_id: scheduled.workId },
+          { status: 200 },
+        );
+      }
+
+      const resolution = String(form.get("resolution") ?? "");
+      if (resolution !== "not_delivered") {
+        return new Response(null, { status: 422 });
+      }
+      const resolved = await database.transaction(async (tx) => {
+        const orderRows = await tx.query<{ version: number | string }>(
+          "select version from orders where id = $1 for update",
+          [orderId],
+        );
+        const order = orderRows.rows[0];
+        if (!order) {
+          return 404;
+        }
+        if (Number(order.version) !== expectedVersion) {
+          return 409;
+        }
+        const ambiguousWork = await tx.query<{ id: string }>(
+          "select id from work_items where order_id = $1 and kind = 'delivery' and status in ('review', 'in_progress')",
+          [orderId],
+        );
+        if (ambiguousWork.rows.length === 0) {
+          return 409;
+        }
+        await tx.query(
+          "update delivery_attempts set status = 'failed' where status in ('review', 'in_flight') and work_id in (select id from work_items where order_id = $1 and kind = 'delivery' and status in ('review', 'in_progress'))",
+          [orderId],
+        );
+        await tx.query(
+          "update work_items set status = 'failed' where order_id = $1 and kind = 'delivery' and status in ('review', 'in_progress')",
+          [orderId],
+        );
+        await tx.query(
+          "update orders set version = version + 1 where id = $1 and version = $2",
+          [orderId, expectedVersion],
+        );
+        await tx.query(
+          "insert into audit_entries (manager, role, target, reason, created_at) values ($1, $2, $3, $4, $5)",
+          [manager.name, "fulfilment", orderId, `ambiguous_delivery_resolved:${resolution}:${reason}`, now()],
+        );
+        return 200;
+      });
+      if (resolved !== 200) {
+        return new Response(null, { status: resolved });
+      }
+      return Response.json({ outcome: "ambiguous_delivery_resolved" }, { status: 200 });
+    } catch {
+      return new Response(null, { status: 503 });
+    }
+  };
+
   const handleDashboardRequest = async (request: Request): Promise<Response> => {
     const url = new URL(request.url);
 
@@ -2654,6 +2976,11 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
     const orderReady = url.pathname.match(/^\/managers\/orders\/([^/]+)\/ready$/);
     if (request.method === "POST" && orderReady) {
       return database ? handleReadyOrder(request, decodeURIComponent(orderReady[1])) : new Response(null, { status: 503 });
+    }
+
+    const orderDeliveryRecovery = url.pathname.match(/^\/managers\/orders\/([^/]+)\/delivery-recovery$/);
+    if (request.method === "POST" && orderDeliveryRecovery) {
+      return database ? handleDeliveryRecovery(request, decodeURIComponent(orderDeliveryRecovery[1])) : new Response(null, { status: 503 });
     }
 
     const orderDetail = url.pathname.match(/^\/managers\/orders\/([^/]+)$/);
