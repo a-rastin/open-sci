@@ -1518,15 +1518,19 @@ export function createPrivateDrfHandler({
               [orderId, customerId],
             );
             const order = orderRows.rows[0];
-            if (
-              !order ||
-              order.selected_deliverable_version == null ||
-              !order.archive_file_id
-            ) {
+            if (!order || order.selected_deliverable_version == null) {
               return {
                 response: Response.json(
                   { outcome: "unsupported_work" },
                   { status: 422 },
+                ),
+              };
+            }
+            if (!order.archive_file_id) {
+              return {
+                response: Response.json(
+                  { outcome: "delivery_blocked" },
+                  { status: 409 },
                 ),
               };
             }
@@ -1564,8 +1568,8 @@ export function createPrivateDrfHandler({
             if (!Number.isSafeInteger(destination)) {
               return {
                 response: Response.json(
-                  { outcome: "dependency_unavailable" },
-                  { status: 503 },
+                  { outcome: "delivery_blocked" },
+                  { status: 409 },
                 ),
               };
             }
