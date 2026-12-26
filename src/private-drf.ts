@@ -2304,6 +2304,10 @@ export function createPrivateDrfHandler({
                 : undefined;
               if (draftId) {
                 await tx.query("delete from staged_files where draft_id = $1", [draftId]);
+                await tx.query(
+                  "update wallet_holds set status = 'released' where customer_id = $1 and status = 'active' and attempt_id in (select id from settlement_attempts where draft_id = $2)",
+                  [customerId, draftId],
+                );
               }
               await tx.query("delete from order_drafts where customer_id = $1", [customerId]);
               await tx.query(
@@ -3555,6 +3559,17 @@ export function createPrivateDrfHandler({
             ) {
               return markInapplicable();
             }
+            const holds = await tx.query<{
+              grant_id: string;
+              amount: number | string;
+            }>(
+              "select grant_id, amount from wallet_holds where attempt_id = $1 and customer_id = $2 and status = 'active' order by grant_id for update",
+              [attempt.id, attempt.customer_id],
+            );
+            const heldTotal = holds.rows.reduce(
+              (sum, hold) => sum + Number(hold.amount),
+              0,
+            );
             const quote = parseJsonValue(draft.quote) as {
               deposit_amount?: unknown;
               final_payment_amount?: unknown;
@@ -3563,12 +3578,30 @@ export function createPrivateDrfHandler({
               !quote ||
               typeof quote !== "object" ||
               typeof quote.deposit_amount !== "number" ||
-              quote.deposit_amount !== totalAmount ||
+              quote.deposit_amount !== totalAmount + heldTotal ||
               typeof quote.final_payment_amount !== "number" ||
               !Number.isSafeInteger(quote.final_payment_amount) ||
               quote.final_payment_amount < 0
             ) {
               return markInapplicable();
+            }
+            for (const hold of holds.rows) {
+              await tx.query(
+                "insert into wallet_spends (id, customer_id, grant_id, amount, created_at) values ($1, $2, $3, $4, $5)",
+                [
+                  randomUUID(),
+                  attempt.customer_id,
+                  hold.grant_id,
+                  Number(hold.amount),
+                  now(),
+                ],
+              );
+            }
+            if (holds.rows.length > 0) {
+              await tx.query(
+                "delete from wallet_holds where attempt_id = $1 and status = 'active'",
+                [attempt.id],
+              );
             }
             const orderId = randomUUID();
             await tx.query(
