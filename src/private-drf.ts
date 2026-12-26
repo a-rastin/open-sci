@@ -1267,6 +1267,231 @@ export const grantReferralReward = async (
   );
 };
 
+export type RevisionClosureRefundPending = {
+  requestId: string;
+  attemptId: string;
+  chargeId: string;
+  payerTelegramId: number;
+};
+
+export const prepareRevisionClosureRefund = async (
+  tx: Tx,
+  params: {
+    orderId: string;
+    revisionId: string;
+    customerId: string;
+    now: Date;
+  },
+): Promise<RevisionClosureRefundPending | null> => {
+  const { orderId, revisionId, customerId, now: at } = params;
+  const spends = await tx.query<{
+    id: string;
+    grant_id: string;
+    source: string;
+    amount: number | string;
+  }>(
+    `select ws.id, ws.grant_id, wg.source, ws.amount
+     from wallet_spends ws
+     join wallet_grants wg on wg.id = ws.grant_id
+     where ws.order_id = $1 and ws.customer_id = $2
+     order by case when wg.source in ('gift_code', 'referral_reward') then 0 else 1 end desc, wg.created_at desc, wg.id desc
+     for update of ws`,
+    [orderId, customerId],
+  );
+  const refundedRows = await tx.query<{
+    spend_id: string;
+    amount: number | string;
+  }>(
+    "select spend_id, coalesce(sum(amount), 0) as amount from wallet_refund_allocations where order_id = $1 group by spend_id",
+    [orderId],
+  );
+  const refundedBySpend = new Map(
+    refundedRows.rows.map((row) => [row.spend_id, Number(row.amount)]),
+  );
+  const remaining = spends.rows.map((row) => ({
+    ...row,
+    remaining: Number(row.amount) - (refundedBySpend.get(row.id) ?? 0),
+  }));
+  const totalRemaining = remaining.reduce(
+    (sum, row) => sum + Math.max(0, row.remaining),
+    0,
+  );
+
+  const settledAttempts = await tx.query<{
+    id: string;
+    amount: number | string;
+    payer_telegram_id: number | string;
+  }>(
+    "select id, amount, payer_telegram_id from settlement_attempts where subject = $1 and status = 'settled' and funding = 'xtr' order by created_at desc, id desc limit 1",
+    [`paid_revision:${revisionId}`],
+  );
+  const settledAttempt = settledAttempts.rows[0];
+  let charge:
+    | {
+        telegram_charge_id: string;
+        payer_telegram_id: number | string;
+        amount: number | string;
+      }
+    | undefined;
+  if (settledAttempt) {
+    const chargeRows = await tx.query<{
+      telegram_charge_id: string;
+      payer_telegram_id: number | string;
+    }>(
+      `select pe.telegram_charge_id, pe.payer_telegram_id
+       from payment_events pe
+       where pe.kind = 'successful_payment' and pe.outcome = 'settled'
+         and pe.evidence->>'attempt_id' = $1
+       order by pe.created_at desc, pe.telegram_charge_id desc
+       limit 1`,
+      [settledAttempt.id],
+    );
+    const found = chargeRows.rows[0];
+    if (found) {
+      charge = {
+        telegram_charge_id: found.telegram_charge_id,
+        payer_telegram_id: found.payer_telegram_id,
+        amount: settledAttempt.amount,
+      };
+    }
+  }
+  if (charge) {
+    const existingAttempt = await tx.query(
+      "select 1 from refund_attempts where telegram_charge_id = $1 limit 1",
+      [charge.telegram_charge_id],
+    );
+    if (existingAttempt.rows.length > 0) {
+      charge = undefined;
+    }
+  }
+  if (!charge && totalRemaining === 0) {
+    return null;
+  }
+
+  const requestId = randomUUID();
+  const attemptId = charge ? randomUUID() : null;
+  await tx.query(
+    "insert into refund_requests (id, order_id, status) values ($1, $2, $3)",
+    [requestId, orderId, charge ? "requested" : "confirmed"],
+  );
+  if (charge && attemptId) {
+    await tx.query(
+      "insert into refund_attempts (id, refund_request_id, telegram_charge_id, payer_telegram_id, amount, status) values ($1, $2, $3, $4, $5, 'pending')",
+      [
+        attemptId,
+        requestId,
+        charge.telegram_charge_id,
+        Number(charge.payer_telegram_id),
+        Number(charge.amount),
+      ],
+    );
+  }
+  let need = totalRemaining;
+  for (const row of remaining) {
+    if (need <= 0) {
+      break;
+    }
+    const take = Math.min(Math.max(0, row.remaining), need);
+    if (take <= 0) {
+      continue;
+    }
+    const grantId = randomUUID();
+    await tx.query(
+      "insert into wallet_grants (id, customer_id, source, amount, created_at) values ($1, $2, $3, $4, $5)",
+      [grantId, customerId, row.source, take, at],
+    );
+    await tx.query(
+      "insert into wallet_refund_allocations (id, refund_request_id, order_id, spend_id, grant_id, amount, created_at) values ($1, $2, $3, $4, $5, $6, $7)",
+      [randomUUID(), requestId, orderId, row.id, grantId, take, at],
+    );
+    need -= take;
+  }
+  return charge && attemptId
+    ? {
+        requestId,
+        attemptId,
+        chargeId: charge.telegram_charge_id,
+        payerTelegramId: Number(charge.payer_telegram_id),
+      }
+    : null;
+};
+
+export const completeXtrRefund = async (
+  database: PGlite,
+  pending: RevisionClosureRefundPending,
+  botToken: string,
+): Promise<number> => {
+  let telegramResult: unknown;
+  let confirmed = false;
+  try {
+    const response = await fetch(
+      `https://api.telegram.org/bot${botToken}/refundStarPayment`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          user_id: pending.payerTelegramId,
+          telegram_payment_charge_id: pending.chargeId,
+        }),
+      },
+    );
+    telegramResult = await response.json();
+    confirmed = response.ok && (telegramResult as { ok?: unknown })?.ok === true;
+  } catch (error) {
+    const evidence = {
+      error: error instanceof Error ? error.message : String(error),
+      ambiguous: true,
+    };
+    try {
+      await database.transaction(async (tx) => {
+        await tx.query(
+          "update refund_requests set status = 'in_review' where id = $1",
+          [pending.requestId],
+        );
+        await tx.query(
+          "update refund_attempts set status = 'in_review', evidence = $2::jsonb where id = $1",
+          [pending.attemptId, JSON.stringify(evidence)],
+        );
+      });
+    } catch {
+      return 503;
+    }
+    return 503;
+  }
+  if (!confirmed) {
+    try {
+      await database.transaction(async (tx) => {
+        await tx.query(
+          "update refund_requests set status = 'failed' where id = $1",
+          [pending.requestId],
+        );
+        await tx.query(
+          "update refund_attempts set status = 'failed', evidence = $2::jsonb where id = $1",
+          [pending.attemptId, JSON.stringify(telegramResult ?? null)],
+        );
+      });
+    } catch {
+      return 503;
+    }
+    return 502;
+  }
+  try {
+    await database.transaction(async (tx) => {
+      await tx.query(
+        "update refund_requests set status = 'confirmed' where id = $1",
+        [pending.requestId],
+      );
+      await tx.query(
+        "update refund_attempts set status = 'confirmed', evidence = $2::jsonb where id = $1",
+        [pending.attemptId, JSON.stringify(telegramResult)],
+      );
+    });
+  } catch {
+    return 503;
+  }
+  return 200;
+};
+
 const conflictResult: MutationResult = {
   status: 409,
   outcome: "conflict",
@@ -5067,8 +5292,12 @@ export function createPrivateDrfHandler({
                 [revisionId],
               );
               await tx.query(
-                "update payment_events set outcome = 'settled', order_id = $2 where telegram_charge_id = $1",
-                [chargeId, revision.order_id],
+                "update payment_events set outcome = 'settled', order_id = $2, evidence = $3::jsonb where telegram_charge_id = $1",
+                [
+                  chargeId,
+                  revision.order_id,
+                  JSON.stringify({ attempt_id: attempt.id }),
+                ],
               );
               return { status: 200, outcome: "settled" };
             }
@@ -5543,6 +5772,12 @@ export function createPrivateDrfHandler({
                 [attempt.id],
               );
             }
+            const refund = await prepareRevisionClosureRefund(tx, {
+              orderId: revision.order_id,
+              revisionId: revision.id,
+              customerId,
+              now: now(),
+            });
             return {
               status: 200,
               outcome: "revision_request_withdrawn" as const,
@@ -5565,6 +5800,7 @@ export function createPrivateDrfHandler({
                     ? null
                     : new Date(closed.due_at).toISOString(),
               },
+              ...(refund ? { refund } : {}),
             };
           }
           if (Number(revision.content_version) !== body.content_version) {
@@ -5653,6 +5889,25 @@ export function createPrivateDrfHandler({
             },
           };
         });
+        if ("refund" in result && result.refund) {
+          if (!botToken) {
+            return Response.json(
+              { outcome: "dependency_unavailable" },
+              { status: 503 },
+            );
+          }
+          const refundStatus = await completeXtrRefund(
+            database,
+            result.refund,
+            botToken,
+          );
+          if (refundStatus !== 200) {
+            return Response.json(
+              { outcome: "dependency_unavailable" },
+              { status: refundStatus },
+            );
+          }
+        }
         return Response.json(
           {
             outcome: result.outcome,

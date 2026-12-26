@@ -5,8 +5,10 @@ import type { PGlite } from "@electric-sql/pglite";
 import { ensurePriceCatalog, readCatalog } from "./price-catalog";
 import {
   addOneTehranMonth,
+  completeXtrRefund,
   createPrivateDrfHandler,
   grantReferralReward,
+  prepareRevisionClosureRefund,
   DOCX_MIME,
   MAX_SOURCE_FILE_BYTES,
   validateSourceFile,
@@ -3708,16 +3710,21 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
 
     try {
       await ensureOrderAccessSchema();
+      if (action === "decline") {
+        await ensureRefundSchema();
+      }
       const result = await database.transaction(async (tx) => {
         const rows = await tx.query<{
           id: string;
+          order_id: string;
           status: string;
           content_version: number | string;
           kind: string;
           reviewed_content_version: number | string | null;
           payment_status: string;
+          customer_id: string;
         }>(
-          "select id, status, content_version, kind, reviewed_content_version, payment_status from revision_requests where id = $1 for update",
+          "select rr.id, rr.order_id, rr.status, rr.content_version, rr.kind, rr.reviewed_content_version, rr.payment_status, o.customer_id from revision_requests rr join orders o on o.id = rr.order_id where rr.id = $1 for update of rr",
           [revisionRequestId],
         );
         const revision = rows.rows[0];
@@ -3759,7 +3766,17 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
               now(),
             ],
           );
-          return { status: 200, outcome: "revision_request_declined" };
+          const refund = await prepareRevisionClosureRefund(tx, {
+            orderId: revision.order_id,
+            revisionId: revisionRequestId,
+            customerId: revision.customer_id,
+            now: now(),
+          });
+          return {
+            status: 200,
+            outcome: "revision_request_declined",
+            ...(refund ? { refund } : {}),
+          };
         }
         if (action === "review") {
           await tx.query(
@@ -3807,15 +3824,28 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
         return { status: 200, outcome: "revision_request_confirmed" };
       });
       if (result.status !== 200) {
-        return result.outcome
+        return "outcome" in result && result.outcome
           ? Response.json(
               { outcome: result.outcome },
               { status: result.status },
             )
           : new Response(null, { status: result.status });
       }
+      if ("refund" in result && result.refund) {
+        if (!botToken) {
+          return new Response(null, { status: 503 });
+        }
+        const refundStatus = await completeXtrRefund(
+          database!,
+          result.refund,
+          botToken,
+        );
+        if (refundStatus !== 200) {
+          return new Response(null, { status: refundStatus });
+        }
+      }
       return Response.json(
-        { outcome: result.outcome },
+        { outcome: "outcome" in result ? result.outcome : undefined },
         { status: 200 },
       );
     } catch {
