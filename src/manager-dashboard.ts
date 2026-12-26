@@ -6,6 +6,7 @@ import { ensurePriceCatalog, readCatalog } from "./price-catalog";
 import {
   addOneTehranMonth,
   createPrivateDrfHandler,
+  grantReferralReward,
   DOCX_MIME,
   MAX_SOURCE_FILE_BYTES,
   validateSourceFile,
@@ -3029,6 +3030,7 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
             "update orders set status = 'delivered', version = version + 1, first_delivered_at = coalesce(first_delivered_at, $2), free_revision_closes_at = coalesce(free_revision_closes_at, $3) where id = $1 and version = $4",
             [orderId, deliveredAt, closesAt, expectedVersion],
           );
+          await grantReferralReward(tx, orderId, deliveredAt);
         } else {
           await tx.query(
             "update delivery_attempts set status = 'failed' where status in ('review', 'in_flight') and work_id in (select id from work_items where order_id = $1 and kind = 'delivery' and status in ('review', 'in_progress'))",
