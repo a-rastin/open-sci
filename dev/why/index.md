@@ -3,3 +3,93 @@ name: index
 ---
 
 # Index.md
+
+## 0
+
+## 1
+
+## 2
+
+## 3
+
+## 4
+
+## 5
+
+## 6
+
+## 7
+
+## 8
+
+## 9
+
+## A
+
+- [Archive retention](archive-retention.md) — terms wording for private archive retention without indefinite Telegram promises
+
+## B
+
+## C
+
+- [Channel membership](channel-membership.md) — who counts as a verified member in the public-channel gate
+- [Customer identity](customer-identity.md) — ownership evidence, phone normalization, and opaque conflicts
+
+## D
+
+## E
+
+## F
+
+## G
+
+## H
+
+## I
+
+- [Idempotency](idempotency.md) — durable bot mutation keys, replay, and conflict semantics
+
+## J
+
+## K
+
+## L
+
+- [Local PostgreSQL](local-postgresql.md) — PGlite as the real local PostgreSQL engine for TypeScript seams
+
+## M
+
+- [Manager recovery](manager-recovery.md) — fresh TOTP, shared transfer guards, and redacted recovery audit
+
+## N
+
+## O
+
+## P
+
+- [Paid outcomes](paid-outcomes.md) — fail-closed pre-checkout eligibility and membership-independent payment event ingestion
+- [Private ingress](private-ingress.md) — workload-credential isolation, per-actor limits, and fail-closed outcomes
+
+## Q
+
+## R
+
+## S
+
+- [Shop routing](shop-routing.md) — destination routing, active-association gating, and fail-closed authorization checks
+
+## T
+
+- [Transfer access](transfer-access.md) — opaque pending transfers, atomic approval revalidation, and attempt evidence across transfer
+
+## U
+
+## V
+
+## W
+
+## X
+
+## Y
+
+## Z

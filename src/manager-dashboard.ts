@@ -1,0 +1,452 @@
+import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import type { PGlite } from "@electric-sql/pglite";
+
+type ManagerAccount = {
+  name: string;
+  password: string;
+  totpSecret: string;
+  permissions?: string[];
+};
+
+type PriceEntry = {
+  service: string;
+  degree: string;
+  basePrice: number;
+};
+
+type FileRecord = {
+  id: string;
+  orderId?: string;
+  revisionRequestId?: string;
+  content: string;
+};
+
+type ManagerDashboardOptions = {
+  managers: ManagerAccount[];
+  prices?: PriceEntry[];
+  files?: FileRecord[];
+  database?: PGlite;
+  now: () => Date;
+};
+
+const BASE32_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+
+const decodeBase32 = (input: string): Buffer => {
+  const cleaned = input.toUpperCase().replace(/=+$/, "");
+  let bits = 0;
+  let value = 0;
+  const bytes: number[] = [];
+  for (const char of cleaned) {
+    const index = BASE32_ALPHABET.indexOf(char);
+    if (index === -1) {
+      continue;
+    }
+    value = (value << 5) | index;
+    bits += 5;
+    if (bits >= 8) {
+      bits -= 8;
+      bytes.push((value >>> bits) & 0xff);
+    }
+  }
+  return Buffer.from(bytes);
+};
+
+const generateTotp = (secret: string, timeMs: number): string => {
+  const counter = Math.floor(timeMs / 1000 / 30);
+  const key = decodeBase32(secret);
+  const message = Buffer.alloc(8);
+  message.writeBigUInt64BE(BigInt(counter));
+  const digest = createHmac("sha1", key).update(message).digest();
+  const offset = digest[digest.length - 1] & 0x0f;
+  const code =
+    ((digest[offset] & 0x7f) << 24) |
+    ((digest[offset + 1] & 0xff) << 16) |
+    ((digest[offset + 2] & 0xff) << 8) |
+    (digest[offset + 3] & 0xff);
+  return String(code % 1_000_000).padStart(6, "0");
+};
+
+const safeEqual = (left: string, right: string): boolean => {
+  const leftDigest = createHash("sha256").update(left).digest();
+  const rightDigest = createHash("sha256").update(right).digest();
+  return timingSafeEqual(leftDigest, rightDigest);
+};
+
+const readCookie = (request: Request, name: string): string | null => {
+  const cookie = request.headers.get("cookie") ?? "";
+  for (const part of cookie.split(";")) {
+    const [key, ...rest] = part.trim().split("=");
+    if (key === name) {
+      return rest.join("=") || null;
+    }
+  }
+  return null;
+};
+
+const IDLE_TIMEOUT_MS = 30 * 60_000;
+const ABSOLUTE_TIMEOUT_MS = 8 * 60 * 60_000;
+
+const RECOVERY_SCHEMA = `
+  create table if not exists audit_entries (
+    id serial primary key,
+    manager text not null,
+    role text not null,
+    target text not null,
+    reason text not null,
+    created_at timestamptz not null default now()
+  );
+  alter table pending_transfers add column if not exists version integer not null default 1;
+`;
+
+export const createManagerDashboard = ({ managers, prices = [], files = [], database, now }: ManagerDashboardOptions) => {
+  const sessions = new Map<string, { name: string; signedInAt: number; lastActivityAt: number }>();
+  const failedSignIns = new Map<string, number>();
+  const offboarded = new Set<string>();
+  const priceEntries = prices.map((entry) => ({ ...entry }));
+  let recoverySchemaReady: Promise<unknown> | undefined;
+  const ensureRecoverySchema = () =>
+    (recoverySchemaReady ??= database!.exec(RECOVERY_SCHEMA));
+
+  const signIn = async (request: Request): Promise<Response> => {
+    let name = "";
+    let password = "";
+    let totp = "";
+    try {
+      const form = await request.formData();
+      name = String(form.get("name") ?? "");
+      password = String(form.get("password") ?? "");
+      totp = String(form.get("totp") ?? "");
+    } catch {
+      return new Response(null, { status: 400 });
+    }
+
+    if ((failedSignIns.get(name) ?? 0) >= 10) {
+      return new Response(null, { status: 429 });
+    }
+
+    const manager = managers.find((candidate) => candidate.name === name);
+    const passwordMatches = manager ? safeEqual(password, manager.password) : false;
+    const totpMatches = manager ? safeEqual(totp, generateTotp(manager.totpSecret, now().getTime())) : false;
+
+    if (!manager || offboarded.has(manager.name) || !passwordMatches || !totpMatches) {
+      failedSignIns.set(name, (failedSignIns.get(name) ?? 0) + 1);
+      return new Response(null, { status: 401 });
+    }
+
+    failedSignIns.delete(name);
+
+    const token = randomBytes(32).toString("base64url");
+    const csrfToken = randomBytes(32).toString("base64url");
+    const signedInAt = now().getTime();
+    sessions.set(token, { name: manager.name, signedInAt, lastActivityAt: signedInAt });
+    const headers = new Headers();
+    headers.append("set-cookie", `manager_session=${token}; Path=/; HttpOnly; Secure; SameSite=Lax`);
+    headers.append("set-cookie", `manager_csrf=${csrfToken}; Path=/; Secure; SameSite=Lax`);
+    return new Response(null, { status: 204, headers });
+  };
+
+  const handlePrices = async (request: Request): Promise<Response> => {
+    const token = readCookie(request, "manager_session");
+    const session = token ? sessions.get(token) : undefined;
+    const currentTime = now().getTime();
+    if (
+      session &&
+      (currentTime - session.lastActivityAt >= IDLE_TIMEOUT_MS || currentTime - session.signedInAt >= ABSOLUTE_TIMEOUT_MS)
+    ) {
+      if (token) sessions.delete(token);
+      return new Response(null, { status: 401 });
+    }
+    const manager = session ? managers.find((candidate) => candidate.name === session.name) : undefined;
+    if (!manager) {
+      return new Response(null, { status: 401 });
+    }
+    if (session) {
+      session.lastActivityAt = currentTime;
+    }
+
+    if (request.method === "GET") {
+      return Response.json(priceEntries);
+    }
+
+    if (request.method !== "POST") {
+      return new Response(null, { status: 404 });
+    }
+
+    const csrfCookie = readCookie(request, "manager_csrf");
+    const csrfHeader = request.headers.get("x-csrf-token");
+    if (!csrfCookie || !csrfHeader || !safeEqual(csrfCookie, csrfHeader)) {
+      return new Response(null, { status: 403 });
+    }
+
+    if (!manager.permissions?.includes("prices")) {
+      return new Response(null, { status: 403 });
+    }
+
+    let service = "";
+    let degree = "";
+    let basePrice = Number.NaN;
+    try {
+      const form = await request.formData();
+      service = String(form.get("service") ?? "");
+      degree = String(form.get("degree") ?? "");
+      basePrice = Number(form.get("basePrice"));
+    } catch {
+      return new Response(null, { status: 400 });
+    }
+
+    const entry = priceEntries.find((candidate) => candidate.service === service && candidate.degree === degree);
+    if (!entry) {
+      return new Response(null, { status: 404 });
+    }
+
+    if (!Number.isFinite(basePrice)) {
+      return new Response(null, { status: 400 });
+    }
+
+    entry.basePrice = basePrice;
+    return new Response(null, { status: 204 });
+  };
+
+  const handleDecision = async (request: Request, permission: string): Promise<Response> => {
+    const token = readCookie(request, "manager_session");
+    const session = token ? sessions.get(token) : undefined;
+    const currentTime = now().getTime();
+    if (
+      session &&
+      (currentTime - session.lastActivityAt >= IDLE_TIMEOUT_MS || currentTime - session.signedInAt >= ABSOLUTE_TIMEOUT_MS)
+    ) {
+      if (token) sessions.delete(token);
+      return new Response(null, { status: 401 });
+    }
+    const manager = session ? managers.find((candidate) => candidate.name === session.name) : undefined;
+    if (!manager) {
+      return new Response(null, { status: 401 });
+    }
+    session.lastActivityAt = currentTime;
+
+    const csrfCookie = readCookie(request, "manager_csrf");
+    const csrfHeader = request.headers.get("x-csrf-token");
+    if (!csrfCookie || !csrfHeader || !safeEqual(csrfCookie, csrfHeader)) {
+      return new Response(null, { status: 403 });
+    }
+
+    if (!manager.permissions?.includes(permission)) {
+      return new Response(null, { status: 403 });
+    }
+
+    let totp = "";
+    try {
+      const form = await request.formData();
+      totp = String(form.get("totp") ?? "");
+    } catch {
+      return new Response(null, { status: 400 });
+    }
+    if (!safeEqual(totp, generateTotp(manager.totpSecret, currentTime))) {
+      return new Response(null, { status: 403 });
+    }
+
+    return new Response(null, { status: 204 });
+  };
+
+  const handleRecovery = async (request: Request): Promise<Response> => {
+    const token = readCookie(request, "manager_session");
+    const session = token ? sessions.get(token) : undefined;
+    const currentTime = now().getTime();
+    if (
+      session &&
+      (currentTime - session.lastActivityAt >= IDLE_TIMEOUT_MS || currentTime - session.signedInAt >= ABSOLUTE_TIMEOUT_MS)
+    ) {
+      if (token) sessions.delete(token);
+      return new Response(null, { status: 401 });
+    }
+    const manager = session ? managers.find((candidate) => candidate.name === session.name) : undefined;
+    if (!manager) {
+      return new Response(null, { status: 401 });
+    }
+    session.lastActivityAt = currentTime;
+
+    const csrfCookie = readCookie(request, "manager_csrf");
+    const csrfHeader = request.headers.get("x-csrf-token");
+    if (!csrfCookie || !csrfHeader || !safeEqual(csrfCookie, csrfHeader)) {
+      return new Response(null, { status: 403 });
+    }
+
+    if (!manager.permissions?.includes("customer-access-recovery")) {
+      return new Response(null, { status: 403 });
+    }
+
+    let form: FormData;
+    try {
+      form = await request.formData();
+    } catch {
+      return new Response(null, { status: 400 });
+    }
+    const totp = String(form.get("totp") ?? "");
+    if (!safeEqual(totp, generateTotp(manager.totpSecret, currentTime))) {
+      return new Response(null, { status: 403 });
+    }
+
+    const customerId = String(form.get("customerId") ?? "");
+    const action = String(form.get("action") ?? "");
+    const pendingAssociationId = String(form.get("pendingAssociationId") ?? "");
+    const version = Number(form.get("version") ?? "");
+    const reason = String(form.get("reason") ?? "");
+    const corroboration = String(form.get("corroboration") ?? "");
+    if (
+      action !== "approve-transfer" ||
+      !customerId ||
+      !pendingAssociationId ||
+      !Number.isSafeInteger(version) ||
+      !reason ||
+      corroboration.trim().length === 0
+    ) {
+      return new Response(null, { status: 422 });
+    }
+
+    try {
+      await ensureRecoverySchema();
+      const outcome = await database!.transaction(async (tx) => {
+        const pending = await tx.query<{
+          status: string;
+          version: number;
+          incumbent_telegram_id: string;
+          new_telegram_id: string;
+          expires_at: Date | string;
+        }>(
+          "select status, version, incumbent_telegram_id, new_telegram_id, expires_at from pending_transfers where approval_token = $1 and customer_id = $2",
+          [pendingAssociationId, customerId],
+        );
+        if (pending.rows.length === 0) {
+          return 404;
+        }
+        const row = pending.rows[0];
+        if (row.status !== "pending") {
+          return 409;
+        }
+        if (new Date(row.expires_at).getTime() <= now().getTime()) {
+          return 404;
+        }
+        if (Number(row.version) !== version) {
+          return 409;
+        }
+        const linkedElsewhere = await tx.query(
+          "select 1 from customer_associations where telegram_id = $1 and active = true and customer_id <> $2",
+          [row.new_telegram_id, customerId],
+        );
+        if (linkedElsewhere.rows.length > 0) {
+          return 409;
+        }
+        const claimed = await tx.query(
+          "update pending_transfers set status = 'used', version = version + 1 where approval_token = $1 and status = 'pending' and version = $2 returning approval_token",
+          [pendingAssociationId, version],
+        );
+        if (claimed.rows.length === 0) {
+          return 409;
+        }
+        await tx.query(
+          "update customer_associations set active = false where telegram_id = $1",
+          [row.incumbent_telegram_id],
+        );
+        await tx.query(
+          "insert into customer_associations (telegram_id, customer_id, active) values ($1, $2, true) on conflict (telegram_id) do update set customer_id = excluded.customer_id, active = true",
+          [row.new_telegram_id, customerId],
+        );
+        await tx.query(
+          "update commerce_attempts set status = 'ineligible' where status = 'unpaid' and customer_id = $1 and payer_telegram_id = $2",
+          [customerId, row.incumbent_telegram_id],
+        );
+        await tx.query(
+          "update pending_transfers set status = 'invalidated' where status = 'pending' and customer_id = $2 and incumbent_telegram_id = $3 and approval_token <> $1",
+          [pendingAssociationId, customerId, row.incumbent_telegram_id],
+        );
+        await tx.query(
+          "insert into audit_entries (manager, role, target, reason, created_at) values ($1, $2, $3, $4, $5)",
+          [manager.name, "manager", customerId, reason, now()],
+        );
+        return 204;
+      });
+      return new Response(null, { status: outcome });
+    } catch {
+      return new Response(null, { status: 503 });
+    }
+  };
+
+  const handleFile = async (request: Request, owner: "orderId" | "revisionRequestId", ownerId: string, fileId: string): Promise<Response> => {
+    const token = readCookie(request, "manager_session");
+    const session = token ? sessions.get(token) : undefined;
+    const currentTime = now().getTime();
+    if (
+      session &&
+      (currentTime - session.lastActivityAt >= IDLE_TIMEOUT_MS || currentTime - session.signedInAt >= ABSOLUTE_TIMEOUT_MS)
+    ) {
+      if (token) sessions.delete(token);
+      return new Response(null, { status: 401 });
+    }
+    const manager = session ? managers.find((candidate) => candidate.name === session.name) : undefined;
+    if (!manager) {
+      return new Response(null, { status: 401 });
+    }
+    session.lastActivityAt = currentTime;
+
+    if (!manager.permissions?.includes("fulfilment")) {
+      return new Response(null, { status: 403 });
+    }
+
+    const file = files.find((candidate) => candidate.id === fileId && candidate[owner] === ownerId);
+    if (!file) {
+      return new Response(null, { status: 404 });
+    }
+
+    return new Response(file.content, { status: 200 });
+  };
+
+  const handleDashboardRequest = async (request: Request): Promise<Response> => {
+    const url = new URL(request.url);
+
+    const orderFile = url.pathname.match(/^\/managers\/orders\/([^/]+)\/files\/([^/]+)$/);
+    if (request.method === "GET" && orderFile) {
+      return handleFile(request, "orderId", decodeURIComponent(orderFile[1]), decodeURIComponent(orderFile[2]));
+    }
+
+    const revisionFile = url.pathname.match(/^\/managers\/revision-requests\/([^/]+)\/files\/([^/]+)$/);
+    if (request.method === "GET" && revisionFile) {
+      return handleFile(request, "revisionRequestId", decodeURIComponent(revisionFile[1]), decodeURIComponent(revisionFile[2]));
+    }
+
+    if (request.method === "POST" && url.pathname === "/managers/sign-in") {
+      return signIn(request);
+    }
+
+    if (url.pathname === "/managers/prices") {
+      return handlePrices(request);
+    }
+
+    if (request.method === "POST" && url.pathname === "/managers/customer-access-recovery") {
+      return database ? handleRecovery(request) : handleDecision(request, "customer-access-recovery");
+    }
+
+    if (request.method === "POST" && url.pathname === "/managers/refund-decisions") {
+      return handleDecision(request, "refund-decisions");
+    }
+
+    return new Response(null, { status: 404 });
+  };
+
+  const offboardManager = (name: string): void => {
+    offboarded.add(name);
+    for (const [token, session] of sessions) {
+      if (session.name === name) {
+        sessions.delete(token);
+      }
+    }
+  };
+
+  const recoverManagerMfa = (name: string, newTotpSecret: string): void => {
+    const manager = managers.find((candidate) => candidate.name === name);
+    if (manager) {
+      manager.totpSecret = newTotpSecret;
+    }
+  };
+
+  return Object.assign(handleDashboardRequest, { offboardManager, recoverManagerMfa });
+};
