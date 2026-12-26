@@ -266,6 +266,49 @@ export function createTelegramWebhookHandler({
       });
 
     const sendDestination = async (chatId: number, destination: string, actorId: number) => {
+      if (destination === "wallet") {
+        let text = "کیف پول";
+        if (privateDrfBaseUrl && workloadCredential) {
+          try {
+            const response = await fetch(`${privateDrfBaseUrl}/private/v1/wallet`, {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                Authorization: `Bearer ${workloadCredential}`,
+              },
+              body: JSON.stringify({
+                action: "read-wallet",
+                actor: { telegram_id: actorId },
+                chat: { id: chatId, type: "private" },
+              }),
+            });
+            const body = (await response.json().catch(() => null)) as {
+              outcome?: string;
+              wallet?: { spendable_stars?: number };
+            } | null;
+            if (
+              response.ok &&
+              body?.outcome === "wallet_read" &&
+              typeof body.wallet?.spendable_stars === "number"
+            ) {
+              text = `کیف پول\nموجودی قابل استفاده: ${body.wallet.spendable_stars} ستاره`;
+            }
+          } catch {
+            // Keep the safe generic response.
+          }
+        }
+        await callTelegram(botToken, "sendMessage", {
+          chat_id: chatId,
+          text,
+          reply_markup: {
+            inline_keyboard: [
+              [{ text: "افزایش موجودی", callback_data: "wallet:topup" }],
+              [{ text: "اعمال کد هدیه", callback_data: "wallet:gift_code" }],
+            ],
+          },
+        });
+        return;
+      }
       if (destination === "prices") {
         let text = "قیمت‌ها";
         if (privateDrfBaseUrl && workloadCredential) {

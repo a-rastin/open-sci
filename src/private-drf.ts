@@ -976,6 +976,7 @@ export function createPrivateDrfHandler({
         url.pathname !== "/private/v1/customer-identity/resolve-destination" &&
         url.pathname !== "/private/v1/customer-identity/pre-checkout-eligibility" &&
         url.pathname !== "/private/v1/payments/start-settlement" &&
+        url.pathname !== "/private/v1/wallet" &&
         url.pathname !== "/private/v1/work/sweep")
     ) {
       return new Response(null, { status: 404 });
@@ -1055,6 +1056,42 @@ export function createPrivateDrfHandler({
       try {
         const services = await readCatalog(database);
         return Response.json({ outcome: "prices_read", services }, { status: 200 });
+      } catch {
+        return Response.json({ outcome: "dependency_unavailable" }, { status: 503 });
+      }
+    }
+
+    if (url.pathname === "/private/v1/wallet") {
+      let body: VerifyContactBody;
+      try {
+        body = (await request.json()) as VerifyContactBody;
+      } catch {
+        return Response.json({ outcome: "invalid_request" }, { status: 422 });
+      }
+      const actorId = body.actor?.telegram_id;
+      if (
+        typeof actorId !== "number" ||
+        !Number.isSafeInteger(actorId) ||
+        body.chat?.type !== "private"
+      ) {
+        return Response.json({ outcome: "invalid_context" }, { status: 422 });
+      }
+      if (body.chat?.id !== actorId) {
+        return Response.json({ outcome: "forbidden" }, { status: 403 });
+      }
+      try {
+        await ensureSchema();
+        const association = await database.query<{ customer_id: string }>(
+          "select customer_id from customer_associations where telegram_id = $1 and active = true",
+          [actorId],
+        );
+        if (association.rows.length === 0) {
+          return Response.json({ outcome: "forbidden" }, { status: 403 });
+        }
+        return Response.json(
+          { outcome: "wallet_read", wallet: { spendable_stars: 0 } },
+          { status: 200 },
+        );
       } catch {
         return Response.json({ outcome: "dependency_unavailable" }, { status: 503 });
       }
