@@ -720,7 +720,8 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
         version: number | string;
         quote: unknown;
         intake: unknown;
-      }>("select id, service, status, version, quote, intake from orders where id = $1", [orderId]);
+        due_at: Date | string | null;
+      }>("select id, service, status, version, quote, intake, due_at from orders where id = $1", [orderId]);
       const order = orderRows.rows[0];
       if (!order) {
         return new Response(null, { status: 404 });
@@ -741,6 +742,9 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
           service: order.service,
           status: order.status,
           version: Number(order.version),
+          overdue:
+            order.due_at != null &&
+            new Date(order.due_at).getTime() < now().getTime(),
           quote: order.quote,
           intake: order.intake,
           files: fileRows.rows.map((file) => ({

@@ -4251,6 +4251,9 @@ export function createPrivateDrfHandler({
             ? new Date(row.accepted_at).toISOString()
             : null,
           due_at: row.due_at ? new Date(row.due_at).toISOString() : null,
+          overdue:
+            row.due_at != null &&
+            new Date(row.due_at).getTime() < now().getTime(),
           created_at: new Date(row.created_at).toISOString(),
         });
         const confirmedOrderFilter = `customer_id = $1 and exists (
