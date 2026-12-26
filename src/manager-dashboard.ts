@@ -535,6 +535,14 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
           [customerId, row.incumbent_telegram_id],
         );
         await tx.query(
+          "update wallet_holds set status = 'released' where status = 'active' and attempt_id in (select id from settlement_attempts where customer_id = $1 and payer_telegram_id = $2 and status = 'active')",
+          [customerId, row.incumbent_telegram_id],
+        );
+        await tx.query(
+          "update settlement_attempts set status = 'invalidated' where customer_id = $1 and payer_telegram_id = $2 and status = 'active'",
+          [customerId, row.incumbent_telegram_id],
+        );
+        await tx.query(
           "update pending_transfers set status = 'invalidated' where status = 'pending' and customer_id = $2 and incumbent_telegram_id = $3 and approval_token <> $1",
           [pendingAssociationId, customerId, row.incumbent_telegram_id],
         );

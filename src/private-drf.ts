@@ -1156,6 +1156,14 @@ export function createPrivateDrfHandler({
           );
           for (const row of expired.rows) {
             await recordDraftCleanup(tx, row.id, row.customer_id);
+            await tx.query(
+              "update wallet_holds set status = 'released' where customer_id = $1 and status = 'active' and attempt_id in (select id from settlement_attempts where draft_id = $2)",
+              [row.customer_id, row.id],
+            );
+            await tx.query(
+              "update settlement_attempts set status = 'invalidated' where draft_id = $1 and status = 'active'",
+              [row.id],
+            );
             await tx.query("delete from staged_files where draft_id = $1", [row.id]);
             await tx.query("delete from order_drafts where id = $1", [row.id]);
           }
@@ -1613,6 +1621,14 @@ export function createPrivateDrfHandler({
           );
           await tx.query(
             "update commerce_attempts set status = 'ineligible' where status = 'unpaid' and customer_id = $1 and payer_telegram_id = $2",
+            [customerId, actorId],
+          );
+          await tx.query(
+            "update wallet_holds set status = 'released' where status = 'active' and attempt_id in (select id from settlement_attempts where customer_id = $1 and payer_telegram_id = $2 and status = 'active')",
+            [customerId, actorId],
+          );
+          await tx.query(
+            "update settlement_attempts set status = 'invalidated' where customer_id = $1 and payer_telegram_id = $2 and status = 'active'",
             [customerId, actorId],
           );
           await tx.query(
@@ -2311,6 +2327,10 @@ export function createPrivateDrfHandler({
                 await tx.query(
                   "update wallet_holds set status = 'released' where customer_id = $1 and status = 'active' and attempt_id in (select id from settlement_attempts where draft_id = $2)",
                   [customerId, draftId],
+                );
+                await tx.query(
+                  "update settlement_attempts set status = 'invalidated' where draft_id = $1 and status = 'active'",
+                  [draftId],
                 );
               }
               await tx.query("delete from order_drafts where customer_id = $1", [customerId]);
