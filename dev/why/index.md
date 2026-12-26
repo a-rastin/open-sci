@@ -89,7 +89,7 @@ name: index
 - [Referral attribution](referral-attribution.md) — deferred verified-Customer Invitation Link candidates, latest-valid handling, and Deposit-time frozen Order referrer
 - [Referral rewards](referral-rewards.md) — net customer funding eligibility, first-delivery 100-Star grant, single reward, and identity-free statistics
 - [Refunds](refunds.md) — full-charge original-payer XTR refunds, persisted attempts with ambiguous review, separate redacted refund status, compensation refund requests with mismatch review, and Telegram reconciliation of in-review refunds without resending
-- [Revision requests](revision-requests.md) — submission-time free eligibility and locked seeded fees, review-gated Paid Revision settlement on a separate charge subject, 96-hour confirmation deadline, pre-confirmation edits with validated DOCX attachments, review and active-attempt invalidation, retained settled fees, and owning-Order late-charge compensation
+- [Revision requests](revision-requests.md) — submission-time free eligibility and locked seeded fees, review-gated Paid Revision settlement on a separate charge subject, 96-hour confirmation deadline, pre-confirmation edits with validated DOCX attachments, review and active-attempt invalidation, retained settled fees, owning-Order late-charge compensation, pre-confirmation withdrawal and Manager decline with entitlement release and source-preserving refunds, and an open question on Order-wide Wallet refund scope
 
 ## S
 
