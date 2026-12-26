@@ -323,6 +323,55 @@ export function createTelegramWebhookHandler({
         });
         return;
       }
+      if (destination === "referral") {
+        let text = [
+          "کد دعوت",
+          "می‌توانید با معرفی ربات به دوستان خود از طریق لینک اختصاصی خود، اعتبار رایگان دریافت کنید",
+          "",
+          `لینک اختصاصی شما:\nhttps://t.me/open_science_bot?start=ref_${actorId}`,
+        ].join("\n");
+        if (privateDrfBaseUrl && workloadCredential) {
+          try {
+            const response = await fetch(`${privateDrfBaseUrl}/private/v1/referrals`, {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                Authorization: `Bearer ${workloadCredential}`,
+              },
+              body: JSON.stringify({
+                action: "read-referral-stats",
+                actor: { telegram_id: actorId },
+                chat: { id: chatId, type: "private" },
+              }),
+            });
+            const body = (await response.json().catch(() => null)) as {
+              outcome?: string;
+              stats?: {
+                invited_customers?: number;
+                qualifying_purchases?: number;
+                earned_stars?: number;
+              };
+            } | null;
+            if (response.ok && body?.outcome === "referral_stats_read") {
+              text = [
+                "کد دعوت",
+                "می‌توانید با معرفی ربات به دوستان خود از طریق لینک اختصاصی خود، اعتبار رایگان دریافت کنید",
+                "",
+                `لینک اختصاصی شما:\nhttps://t.me/open_science_bot?start=ref_${actorId}`,
+                "",
+                "آمار دعوت‌ها:",
+                `دعوت‌شدگان: ${body.stats?.invited_customers ?? 0}`,
+                `خریدهای واجد شرایط: ${body.stats?.qualifying_purchases ?? 0}`,
+                `اعتبار رایگان کسب‌شده: ${body.stats?.earned_stars ?? 0} ستاره`,
+              ].join("\n");
+            }
+          } catch {
+            // Keep the Invitation Link response without statistics.
+          }
+        }
+        await callTelegram(botToken, "sendMessage", { chat_id: chatId, text });
+        return;
+      }
       if (destination === "prices") {
         let text = "قیمت‌ها";
         if (privateDrfBaseUrl && workloadCredential) {

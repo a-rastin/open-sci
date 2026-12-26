@@ -1151,6 +1151,7 @@ export function createPrivateDrfHandler({
         url.pathname !== "/private/v1/payments/events" &&
         url.pathname !== "/private/v1/orders/status" &&
         url.pathname !== "/private/v1/wallet" &&
+        url.pathname !== "/private/v1/referrals" &&
         url.pathname !== "/private/v1/work/sweep")
     ) {
       return new Response(null, { status: 404 });
@@ -1499,6 +1500,52 @@ export function createPrivateDrfHandler({
           {
             outcome: "wallet_read",
             wallet: { spendable_stars: Number(balance.rows[0]?.spendable ?? 0) },
+          },
+          { status: 200 },
+        );
+      } catch {
+        return Response.json({ outcome: "dependency_unavailable" }, { status: 503 });
+      }
+    }
+
+    if (url.pathname === "/private/v1/referrals") {
+      let body: VerifyContactBody;
+      try {
+        body = (await request.json()) as VerifyContactBody;
+      } catch {
+        return Response.json({ outcome: "invalid_request" }, { status: 422 });
+      }
+      const actorId = body.actor?.telegram_id;
+      if (
+        typeof actorId !== "number" ||
+        !Number.isSafeInteger(actorId) ||
+        body.chat?.type !== "private"
+      ) {
+        return Response.json({ outcome: "invalid_context" }, { status: 422 });
+      }
+      if (body.chat?.id !== actorId) {
+        return Response.json({ outcome: "forbidden" }, { status: 403 });
+      }
+      if (body.action !== "read-referral-stats") {
+        return Response.json({ outcome: "invalid_request" }, { status: 422 });
+      }
+      try {
+        await ensureSchema();
+        const association = await database.query<{ customer_id: string }>(
+          "select customer_id from customer_associations where telegram_id = $1 and active = true",
+          [actorId],
+        );
+        if (association.rows.length === 0) {
+          return Response.json({ outcome: "forbidden" }, { status: 403 });
+        }
+        return Response.json(
+          {
+            outcome: "referral_stats_read",
+            stats: {
+              invited_customers: 0,
+              qualifying_purchases: 0,
+              earned_stars: 0,
+            },
           },
           { status: 200 },
         );
