@@ -4008,8 +4008,14 @@ export function createPrivateDrfHandler({
           body.page > 0
             ? body.page
             : 1;
+        const confirmedOrderFilter = `customer_id = $1 and exists (
+          select 1 from installment_payments
+          where installment_payments.order_id = orders.id
+            and installment_payments.kind = 'deposit'
+            and installment_payments.status = 'settled'
+        )`;
         const countRows = await database.query<{ total: number | string }>(
-          "select count(*) as total from orders where customer_id = $1",
+          `select count(*) as total from orders where ${confirmedOrderFilter}`,
           [customerId],
         );
         const total = Number(countRows.rows[0]?.total ?? 0);
@@ -4020,7 +4026,7 @@ export function createPrivateDrfHandler({
           quote: unknown;
           created_at: Date | string;
         }>(
-          "select id, service, status, quote, created_at from orders where customer_id = $1 order by created_at desc, id desc limit $2 offset $3",
+          `select id, service, status, quote, created_at from orders where ${confirmedOrderFilter} order by created_at desc, id desc limit $2 offset $3`,
           [customerId, pageSize, (page - 1) * pageSize],
         );
         const orders = [];
