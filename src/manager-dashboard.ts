@@ -819,7 +819,7 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
       }
     }
 
-    if (action !== "refund-deposit" || !botToken) {
+    if (!botToken) {
       return new Response(null, { status: 422 });
     }
 
@@ -829,6 +829,240 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
       chargeId: string;
       payerTelegramId: number;
     };
+
+    const attemptRefund = async (pending: PendingRefund): Promise<Response> => {
+      let telegramResult: unknown;
+      let confirmed = false;
+      try {
+        const response = await fetch(
+          `https://api.telegram.org/bot${botToken}/refundStarPayment`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              user_id: pending.payerTelegramId,
+              telegram_payment_charge_id: pending.chargeId,
+            }),
+          },
+        );
+        telegramResult = await response.json();
+        confirmed =
+          response.ok && (telegramResult as { ok?: unknown })?.ok === true;
+      } catch (error) {
+        const evidence = {
+          error: error instanceof Error ? error.message : String(error),
+          ambiguous: true,
+        };
+        try {
+          await database!.transaction(async (tx) => {
+            await tx.query(
+              "update refund_requests set status = 'in_review' where id = $1",
+              [pending.requestId],
+            );
+            await tx.query(
+              "update refund_attempts set status = 'in_review', evidence = $2::jsonb where id = $1",
+              [pending.attemptId, JSON.stringify(evidence)],
+            );
+          });
+        } catch {
+          return new Response(null, { status: 503 });
+        }
+        return new Response(null, { status: 503 });
+      }
+
+      if (!confirmed) {
+        try {
+          await database!.transaction(async (tx) => {
+            await tx.query(
+              "update refund_requests set status = 'failed' where id = $1",
+              [pending.requestId],
+            );
+            await tx.query(
+              "update refund_attempts set status = 'failed', evidence = $2::jsonb where id = $1",
+              [pending.attemptId, JSON.stringify(telegramResult ?? null)],
+            );
+          });
+        } catch {
+          return new Response(null, { status: 503 });
+        }
+        return new Response(null, { status: 502 });
+      }
+
+      try {
+        await database!.transaction(async (tx) => {
+          await tx.query(
+            "update refund_requests set status = 'confirmed' where id = $1",
+            [pending.requestId],
+          );
+          await tx.query(
+            "update refund_attempts set status = 'confirmed', evidence = $2::jsonb where id = $1",
+            [pending.attemptId, JSON.stringify(telegramResult)],
+          );
+        });
+      } catch {
+        return new Response(null, { status: 503 });
+      }
+
+      return Response.json(
+        {
+          outcome: "refund_confirmed",
+          refund_request: { id: pending.requestId, status: "confirmed" },
+        },
+        { status: 200 },
+      );
+    };
+
+    if (action === "retry-refund") {
+      const refundRequestId = String(form.get("refundRequestId") ?? "");
+      if (!refundRequestId) {
+        return new Response(null, { status: 422 });
+      }
+      let pending: PendingRefund | number;
+      try {
+        await ensureRefundSchema();
+        pending = await database!.transaction(
+          async (tx): Promise<PendingRefund | number> => {
+            const orderRows = await tx.query<{ version: number }>(
+              "select version from orders where id = $1 for update",
+              [orderId],
+            );
+            if (orderRows.rows.length === 0) {
+              return 404;
+            }
+            if (Number(orderRows.rows[0].version) !== version) {
+              return 409;
+            }
+            const requestRows = await tx.query<{ status: string }>(
+              "select status from refund_requests where id = $1 and order_id = $2 for update",
+              [refundRequestId, orderId],
+            );
+            if (requestRows.rows.length === 0) {
+              return 404;
+            }
+            if (requestRows.rows[0].status !== "failed") {
+              return 409;
+            }
+            const previousRows = await tx.query<{
+              telegram_charge_id: string;
+              payer_telegram_id: number | string;
+              amount: number | string;
+            }>(
+              "select telegram_charge_id, payer_telegram_id, amount from refund_attempts where refund_request_id = $1 order by created_at desc, id desc limit 1",
+              [refundRequestId],
+            );
+            const previous = previousRows.rows[0];
+            if (!previous) {
+              return 409;
+            }
+            const attemptId = randomUUID();
+            await tx.query(
+              "update refund_requests set status = 'requested' where id = $1",
+              [refundRequestId],
+            );
+            await tx.query(
+              "insert into refund_attempts (id, refund_request_id, telegram_charge_id, payer_telegram_id, amount, status) values ($1, $2, $3, $4, $5, 'pending')",
+              [
+                attemptId,
+                refundRequestId,
+                previous.telegram_charge_id,
+                Number(previous.payer_telegram_id),
+                Number(previous.amount),
+              ],
+            );
+            await tx.query(
+              "update orders set version = version + 1 where id = $1",
+              [orderId],
+            );
+            await tx.query(
+              "insert into audit_entries (manager, role, target, reason, created_at) values ($1, $2, $3, $4, $5)",
+              [manager.name, "refund", orderId, reason, now()],
+            );
+            return {
+              requestId: refundRequestId,
+              attemptId,
+              chargeId: previous.telegram_charge_id,
+              payerTelegramId: Number(previous.payer_telegram_id),
+            };
+          },
+        );
+      } catch {
+        return new Response(null, { status: 503 });
+      }
+      if (typeof pending === "number") {
+        return new Response(null, { status: pending });
+      }
+      return attemptRefund(pending);
+    }
+
+    if (action === "resolve-refund") {
+      const refundRequestId = String(form.get("refundRequestId") ?? "");
+      const resolution = String(form.get("resolution") ?? "");
+      if (
+        !refundRequestId ||
+        (resolution !== "failed" && resolution !== "confirmed")
+      ) {
+        return new Response(null, { status: 422 });
+      }
+      try {
+        await ensureRefundSchema();
+        const resolved = await database!.transaction(
+          async (
+            tx,
+          ): Promise<number | { id: string; status: string }> => {
+            const orderRows = await tx.query<{ version: number }>(
+              "select version from orders where id = $1 for update",
+              [orderId],
+            );
+            if (orderRows.rows.length === 0) {
+              return 404;
+            }
+            if (Number(orderRows.rows[0].version) !== version) {
+              return 409;
+            }
+            const requestRows = await tx.query<{ status: string }>(
+              "select status from refund_requests where id = $1 and order_id = $2 for update",
+              [refundRequestId, orderId],
+            );
+            if (requestRows.rows.length === 0) {
+              return 404;
+            }
+            if (requestRows.rows[0].status !== "in_review") {
+              return 409;
+            }
+            await tx.query(
+              "update refund_requests set status = $2 where id = $1",
+              [refundRequestId, resolution],
+            );
+            await tx.query(
+              "update refund_attempts set status = $2 where refund_request_id = $1 and status = 'in_review'",
+              [refundRequestId, resolution],
+            );
+            await tx.query(
+              "update orders set version = version + 1 where id = $1",
+              [orderId],
+            );
+            await tx.query(
+              "insert into audit_entries (manager, role, target, reason, created_at) values ($1, $2, $3, $4, $5)",
+              [manager.name, "refund", orderId, reason, now()],
+            );
+            return { id: refundRequestId, status: resolution };
+          },
+        );
+        if (typeof resolved === "number") {
+          return new Response(null, { status: resolved });
+        }
+        return Response.json(
+          { outcome: "refund_resolved", refund_request: resolved },
+          { status: 200 },
+        );
+      } catch {
+        return new Response(null, { status: 503 });
+      }
+    }
+
+    if (action !== "refund-deposit") {
+      return new Response(null, { status: 422 });
+    }
 
     let pending: PendingRefund | number;
     try {
@@ -898,45 +1132,78 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
       return new Response(null, { status: pending });
     }
 
-    let telegramResult: unknown;
+    return attemptRefund(pending);
+  };
+
+  const handleRefundsRead = async (request: Request): Promise<Response> => {
+    const token = readCookie(request, "manager_session");
+    const session = token ? sessions.get(token) : undefined;
+    const currentTime = now().getTime();
+    if (
+      session &&
+      (currentTime - session.lastActivityAt >= IDLE_TIMEOUT_MS ||
+        currentTime - session.signedInAt >= ABSOLUTE_TIMEOUT_MS)
+    ) {
+      if (token) sessions.delete(token);
+      return new Response(null, { status: 401 });
+    }
+    const manager = session
+      ? managers.find((candidate) => candidate.name === session.name)
+      : undefined;
+    if (!manager) {
+      return new Response(null, { status: 401 });
+    }
+    session.lastActivityAt = currentTime;
+
+    if (!manager.permissions?.includes("refund-decisions")) {
+      return new Response(null, { status: 403 });
+    }
+
+    const orderId = new URL(request.url).searchParams.get("orderId") ?? "";
+    if (!orderId) {
+      return new Response(null, { status: 422 });
+    }
+
     try {
-      const response = await fetch(`https://api.telegram.org/bot${botToken}/refundStarPayment`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          user_id: pending.payerTelegramId,
-          telegram_payment_charge_id: pending.chargeId,
-        }),
-      });
-      telegramResult = await response.json();
-      if (!response.ok || (telegramResult as { ok?: unknown })?.ok !== true) {
-        return new Response(null, { status: 502 });
+      await ensureRefundSchema();
+      const orderRows = await database!.query<{ id: string; status: string }>(
+        "select id, status from orders where id = $1",
+        [orderId],
+      );
+      if (orderRows.rows.length === 0) {
+        return new Response(null, { status: 404 });
       }
-    } catch {
-      return new Response(null, { status: 503 });
-    }
-
-    try {
-      await database!.transaction(async (tx) => {
-        await tx.query("update refund_requests set status = 'confirmed' where id = $1", [
-          pending.requestId,
-        ]);
-        await tx.query(
-          "update refund_attempts set status = 'confirmed', evidence = $2::jsonb where id = $1",
-          [pending.attemptId, JSON.stringify(telegramResult)],
+      const requestRows = await database!.query<{
+        id: string;
+        status: string;
+      }>(
+        "select id, status from refund_requests where order_id = $1 order by created_at, id",
+        [orderId],
+      );
+      const refundRequests = [];
+      for (const row of requestRows.rows) {
+        const attemptRows = await database!.query<{
+          id: string;
+          status: string;
+          evidence: unknown;
+        }>(
+          "select id, status, evidence from refund_attempts where refund_request_id = $1 order by created_at, id",
+          [row.id],
         );
+        refundRequests.push({
+          id: row.id,
+          status: row.status,
+          attempts: attemptRows.rows,
+        });
+      }
+      return Response.json({
+        outcome: "refunds_read",
+        order: orderRows.rows[0],
+        refund_requests: refundRequests,
       });
     } catch {
       return new Response(null, { status: 503 });
     }
-
-    return Response.json(
-      {
-        outcome: "refund_confirmed",
-        refund_request: { id: pending.requestId, status: "confirmed" },
-      },
-      { status: 200 },
-    );
   };
 
   const handleDashboardRequest = async (request: Request): Promise<Response> => {
@@ -962,6 +1229,10 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
 
     if (request.method === "POST" && url.pathname === "/managers/customer-access-recovery") {
       return database ? handleRecovery(request) : handleDecision(request, "customer-access-recovery");
+    }
+
+    if (request.method === "GET" && url.pathname === "/managers/refunds") {
+      return database ? handleRefundsRead(request) : new Response(null, { status: 503 });
     }
 
     if (request.method === "POST" && url.pathname === "/managers/refund-decisions") {

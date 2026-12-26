@@ -43,6 +43,7 @@ type VerifyContactBody = {
   username?: unknown;
   intake?: unknown;
   customer_id?: unknown;
+  order_id?: unknown;
   kind?: unknown;
   charge_id?: unknown;
   archive_ref?: unknown;
@@ -1129,6 +1130,7 @@ export function createPrivateDrfHandler({
         url.pathname !== "/private/v1/payments/start-settlement" &&
         url.pathname !== "/private/v1/payments/checkout" &&
         url.pathname !== "/private/v1/payments/events" &&
+        url.pathname !== "/private/v1/orders/status" &&
         url.pathname !== "/private/v1/wallet" &&
         url.pathname !== "/private/v1/work/sweep")
     ) {
@@ -3661,6 +3663,74 @@ export function createPrivateDrfHandler({
         return Response.json({ outcome: "conflict" }, { status: 409 });
       } catch {
         return Response.json({ outcome: "dependency_unavailable" }, { status: 503 });
+      }
+    }
+
+    if (url.pathname === "/private/v1/orders/status") {
+      let body: VerifyContactBody;
+      try {
+        body = (await request.json()) as VerifyContactBody;
+      } catch {
+        return Response.json({ outcome: "invalid_request" }, { status: 422 });
+      }
+      const actorId = body.actor?.telegram_id;
+      if (
+        typeof actorId !== "number" ||
+        !Number.isSafeInteger(actorId) ||
+        body.chat?.type !== "private"
+      ) {
+        return Response.json({ outcome: "invalid_context" }, { status: 422 });
+      }
+      if (body.chat?.id !== actorId) {
+        return Response.json({ outcome: "forbidden" }, { status: 403 });
+      }
+      if (
+        body.action !== "read-order-status" ||
+        typeof body.order_id !== "string" ||
+        body.order_id.length === 0
+      ) {
+        return Response.json({ outcome: "invalid_request" }, { status: 422 });
+      }
+      try {
+        await ensureSchema();
+        const association = await database.query<{ customer_id: string }>(
+          "select customer_id from customer_associations where telegram_id = $1 and active = true",
+          [actorId],
+        );
+        if (association.rows.length === 0) {
+          return Response.json({ outcome: "forbidden" }, { status: 403 });
+        }
+        const customerId = association.rows[0].customer_id;
+        const orderRows = await database.query<{ id: string; status: string }>(
+          "select id, status from orders where id = $1 and customer_id = $2",
+          [body.order_id, customerId],
+        );
+        if (orderRows.rows.length === 0) {
+          return Response.json({ outcome: "not_found" }, { status: 404 });
+        }
+        let refunds: Array<{ id: string; status: string }> = [];
+        try {
+          const refundRows = await database.query<{ id: string; status: string }>(
+            "select id, status from refund_requests where order_id = $1 order by created_at, id",
+            [body.order_id],
+          );
+          refunds = refundRows.rows;
+        } catch {
+          refunds = [];
+        }
+        return Response.json(
+          {
+            outcome: "order_status_read",
+            order: orderRows.rows[0],
+            refunds,
+          },
+          { status: 200 },
+        );
+      } catch {
+        return Response.json(
+          { outcome: "dependency_unavailable" },
+          { status: 503 },
+        );
       }
     }
 
