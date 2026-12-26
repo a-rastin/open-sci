@@ -1666,6 +1666,22 @@ export const createManagerDashboard = ({ managers, prices = [], files = [], data
 
     const file = files.find((candidate) => candidate.id === fileId && candidate[owner] === ownerId);
     if (file) {
+      if (database) {
+        try {
+          await database.query(
+            "insert into audit_entries (manager, role, target, reason, created_at) values ($1, $2, $3, $4, $5)",
+            [
+              manager.name,
+              "fulfilment",
+              `${ownerId}:${fileId}`,
+              owner === "orderId" ? "order_file_access" : "revision_file_access",
+              now(),
+            ],
+          );
+        } catch {
+          return new Response(null, { status: 503 });
+        }
+      }
       return new Response(file.content, { status: 200 });
     }
     if (!database) {
